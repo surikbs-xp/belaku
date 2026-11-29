@@ -92,6 +92,33 @@ deferring it took 480 of 959 flips.
 Close-then-open is the order the broker sees. Opening the new side first would
 briefly carry both, which the order manager refuses everywhere else.
 
+### The hold cap
+
+`STRATEGY_<n>_MAX_HOLD` closes a position once it has been open that many bars,
+then waits for the next fresh signal. The 60m book ships with 20; the 15m book
+has it off.
+
+It is a **time** exit, not a price stop, and that is why it works where a stop
+does not. A 60-minute NIFTY bar ranges about 129 points, so any stop tight enough
+to cap a loss sits inside the bar's own noise — measured on three years of bars,
+a stop was overshot by a mean of 49 points and filled at its own price on 1% of
+exits. A time exit has no fill to be gamed: it closes at the bar's close, a price
+that actually traded.
+
+What it buys is re-entry. Without a cap, 178 of 226 trades ran past 20 bars and
+the profit sat in the long tail; with the cap the same trend is harvested
+repeatedly instead of ridden once. Trade count rises 63% and gross per trade
+rises from +12.88 to +26.78 points, which more than pays for the extra round
+trips.
+
+A time exit reports **no reversal**, so the book goes flat and re-enters on the
+next fresh transition. Re-entering on the closing bar would defeat the cap: that
+bar is by definition still inside the trend that has already run its 20 bars.
+
+The clock is the *position's*, counted from its `entry_time` against the bar the
+verdict was computed on. A restart, a reconnect or a missed bar therefore cannot
+reset it — a cap that silently restarts is a cap that never fires.
+
 A run of bullish bars therefore produces exactly one entry, because only the bar
 where the pair *starts* agreeing is a signal. That is what makes an exit final:
 the signal in force when the position closed is never re-used, so the next trade

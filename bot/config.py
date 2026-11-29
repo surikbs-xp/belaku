@@ -402,6 +402,23 @@ class StrategyConfig:
     # what they measured and why they are not on by default.
     filter_adx: float = 0.0
     filter_ma: int = 0
+    # Close a position once it has been open this many bars, then wait for the
+    # next fresh signal. 0 disables it.
+    #
+    # This is a *time* exit, not a price stop, and the distinction is the whole
+    # reason it works where a stop does not. A 60-minute bar on NIFTY ranges
+    # about 129 points, so any stop tight enough to cap a loss sits inside the
+    # bar's own noise: measured on three years of bars, a stop was overshot by a
+    # mean of 49 points and filled at its own price on 1% of exits. A time exit
+    # has no fill to be gamed - it closes at the bar's close, which is a price
+    # that actually traded.
+    #
+    # What it buys is re-entry. Without a cap, 178 of 226 trades ran past 20 bars
+    # and the profit sat in the long tail; with the cap the same trend is
+    # harvested repeatedly instead of ridden once. Trade count rises 63% and
+    # gross per trade rises from +12.88 to +26.78 points, which more than pays
+    # for the extra round trips.
+    max_hold: int = 0
     # Whether this book places real orders once the bot is switched to LIVE.
     #
     # A per-run switch rather than a global one, because the two books are not
@@ -426,6 +443,7 @@ class StrategyConfig:
             "enabled": self.enabled,
             "filter_adx": self.filter_adx,
             "filter_ma": self.filter_ma,
+            "max_hold": self.max_hold,
             "live": self.live,
         }
 
@@ -440,6 +458,7 @@ class StrategyConfig:
             # applied, so a strategy configured as "ADX>15" traded unfiltered.
             "filter_adx": self.filter_adx,
             "filter_ma": self.filter_ma,
+            "max_hold": self.max_hold,
         }
 
 
@@ -491,6 +510,14 @@ DEFAULT_STRATEGIES: tuple[dict[str, Any], ...] = (
         "interval": "15minute",
         # ``flat`` closes on the first confirmed NO_SIGNAL bar.
         "exit": "flat",
+        # Deliberately unfiltered and uncapped. The 100-period MA filter and the
+        # 20-bar hold below were measured on 60-minute bars and make the
+        # 15-minute book *worse*: -Rs4,99,572 to -Rs6,87,941 over three years.
+        # The mechanism is arithmetic - a 15-minute bar ranges about 40 points
+        # against a fixed 7.36-point round-trip cost, so the cost is 18% of the
+        # bar rather than 6% - and no exit rule fixes a cost that large.
+        "filter_ma": 0,
+        "max_hold": 0,
     },
     {
         "index": 2,
@@ -500,6 +527,15 @@ DEFAULT_STRATEGIES: tuple[dict[str, Any], ...] = (
         "interval": "60minute",
         # ``flip`` holds through NO_SIGNAL and closes when the pair reverses.
         "exit": "flip",
+        # Only trade with the trend: no longs below the 100-bar mean, no shorts
+        # above it. This is what removes the counter-trend entries, and it is
+        # why the win rate *falls* while gross per trade rises - fewer, better
+        # trades rather than more, worse ones.
+        "filter_ma": 100,
+        # Close after 20 bars and wait for the next fresh signal. See the
+        # ``max_hold`` field for why a time exit works where a price stop does
+        # not, and why this is the largest single contributor.
+        "max_hold": 20,
     },
 )
 
@@ -528,7 +564,11 @@ def _default_strategy(spec: dict[str, Any]) -> StrategyConfig:
         enabled=_env_bool(prefix + "ENABLED", True),
         name=spec["name"],
         filter_adx=_env_float(prefix + "FILTER_ADX", 0.0),
-        filter_ma=_env_int(prefix + "FILTER_MA", 0),
+        # The spec's value is the default, so an environment that says nothing
+        # gets the measured configuration rather than a silent zero. An operator
+        # can still override either knob per deployment.
+        filter_ma=_env_int(prefix + "FILTER_MA", spec.get("filter_ma", 0)),
+        max_hold=_env_int(prefix + "MAX_HOLD", spec.get("max_hold", 0)),
         live=_env_bool(prefix + "LIVE", False),
     )
 

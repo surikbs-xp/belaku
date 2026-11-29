@@ -9715,6 +9715,197 @@ def test_the_two_configured_strategies_are_gift_15m_and_nifty_60m(monkeypatch) -
     assert configs["nifty-60m"].interval == "60minute"
 
 
+def test_only_the_60m_book_carries_the_measured_filters(monkeypatch) -> None:
+    """The MA filter and the hold cap belong to the 60m book alone.
+
+    Both were measured on 60-minute bars. Applied to the 15-minute book they make
+    it worse (-Rs4,99,572 to -Rs6,87,941 over three years), because a 15-minute
+    bar ranges about 40 points against a fixed 7.36-point round-trip cost. Pinning
+    the split stops a future "apply it everywhere" from silently regressing the
+    book that has no edge to filter.
+    """
+    configs = {c.id: c for c in config.strategy_configs()}
+
+    assert configs["nifty-60m"].filter_ma == 100
+    assert configs["nifty-60m"].max_hold == 20
+
+    assert configs["gift-15m"].filter_ma == 0
+    assert configs["gift-15m"].max_hold == 0
+
+
+def test_the_hold_cap_can_be_overridden_per_deployment(monkeypatch) -> None:
+    """The spec's value is a default, not a hardcode."""
+    monkeypatch.setenv("STRATEGY_2_MAX_HOLD", "12")
+    monkeypatch.setenv("STRATEGY_2_FILTER_MA", "50")
+
+    configs = {c.id: c for c in config.strategy_configs()}
+
+    assert configs["nifty-60m"].max_hold == 12
+    assert configs["nifty-60m"].filter_ma == 50
+
+
+def test_the_hold_cap_reaches_the_strategy_params(monkeypatch) -> None:
+    """A cap that is parsed but never passed is a cap that never fires.
+
+    This is the failure the ADX and MA filters already had once: configured,
+    reported on the dashboard, and absent from the params the engine actually
+    evaluated with.
+    """
+    configs = {c.id: c for c in config.strategy_configs()}
+
+    assert configs["nifty-60m"].strategy_params()["max_hold"] == 20
+    assert configs["gift-15m"].strategy_params()["max_hold"] == 0
+
+
+def test_bars_held_counts_from_the_position_not_the_process() -> None:
+    """The clock is the trade's, so a restart cannot reset it.
+
+    A cap that silently restarts on every reconnect is a cap that never fires,
+    which is the failure mode that would matter most - it would look configured
+    and do nothing.
+    """
+    from engine import StrategyEngine
+    from kite_client import IST
+
+    engine = StrategyEngine.__new__(StrategyEngine)
+
+    class Source:
+        seconds = 3600
+
+    class Run:
+        source = Source()
+
+    def held(entry: str, bar: str) -> int | None:
+        return engine._bars_held(
+            [{"entry_time": entry}],
+            type("V", (), {"signal_candle": {"time": bar}})(),
+            Run(),
+        )
+
+    assert held("2026-11-27 09:15:00", "2026-11-27 09:15:00") == 0
+    assert held("2026-11-27 09:15:00", "2026-11-27 19:15:00") == 10
+    assert held("2026-11-27 09:15:00", "2026-11-28 05:15:00") == 20
+
+    # An unreadable entry time must not read as "expired" - that would close a
+    # trade on a bad timestamp.
+    assert held("not-a-time", "2026-11-28 05:15:00") is None
+    # Nor may a missing bar.
+    assert engine._bars_held(
+        [{"entry_time": "2026-11-27 09:15:00"}], type("V", (), {"signal_candle": None})(), Run()
+    ) is None
+
+
+def test_the_hold_cap_closes_a_position_that_has_run_too_long(monkeypatch, tmp_path) -> None:
+    """A position open past the cap is squared off, and reports no reversal.
+
+    No ``reverse_to`` is the point: the caller goes flat and waits for the next
+    fresh transition. Re-entering on the closing bar would defeat the cap, since
+    that bar is by definition still inside the trend that has already run.
+    """
+    use_test_database(monkeypatch, tmp_path)
+    from engine import StrategyEngine
+
+    engine = StrategyEngine.__new__(StrategyEngine)
+    engine._lock = __import__("threading").RLock()
+    engine.state = SimpleNamespace(last_error=None)
+    engine._breach = None
+
+    db.open_position(
+        "NIFTY26DECFUT", 65, 25_000.0,
+        mode=PAPER, strategy_id="nifty-60m",
+        entry_time="2026-11-27 09:15:00",
+    )
+
+    closed = {}
+
+    class Manager:
+        paused = False
+
+        def current_symbol(self):
+            return "NIFTY26DECFUT"
+
+        def square_off(self, **kwargs):
+            closed.update(kwargs)
+            return SimpleNamespace(
+                ok=True, reason="closed", details={"closed_positions": 1}
+            )
+
+    monkeypatch.setattr("engine.get_order_manager", lambda: Manager())
+
+    class Source:
+        seconds = 3600
+
+    class Run:
+        id = "nifty-60m"
+        source = Source()
+
+        def mode(self):
+            return PAPER
+
+    verdict = type("V", (), {
+        "signal": "BULL",
+        "previous_signal": "BULL",
+        "signal_candle": {"time": "2026-11-28 05:15:00"},
+    })()
+
+    report = engine.exit_on_signal(verdict, Run(), {"exit": "flip", "max_hold": 20})
+
+    assert report is not None, "a position held 20 bars must be closed"
+    assert report["kind"] == "MAX_HOLD"
+    assert report["confirmed"] is True
+    assert report.get("reverse_to") is None, (
+        "a time exit must not reverse on the same bar; that defeats the cap"
+    )
+    assert closed["reason"] == "MAX_HOLD"
+    assert closed["strategy_id"] == "nifty-60m"
+
+
+def test_the_hold_cap_leaves_a_young_position_alone(monkeypatch, tmp_path) -> None:
+    """Under the cap, and with the pair still agreeing, nothing happens."""
+    use_test_database(monkeypatch, tmp_path)
+    from engine import StrategyEngine
+
+    engine = StrategyEngine.__new__(StrategyEngine)
+    engine._lock = __import__("threading").RLock()
+    engine.state = SimpleNamespace(last_error=None)
+    engine._breach = None
+
+    db.open_position(
+        "NIFTY26DECFUT", 65, 25_000.0,
+        mode=PAPER, strategy_id="nifty-60m",
+        entry_time="2026-11-27 09:15:00",
+    )
+
+    class Manager:
+        paused = False
+
+        def current_symbol(self):
+            return "NIFTY26DECFUT"
+
+        def square_off(self, **kwargs):  # pragma: no cover - must not be called
+            raise AssertionError("a position under the cap must not be closed")
+
+    monkeypatch.setattr("engine.get_order_manager", lambda: Manager())
+
+    class Source:
+        seconds = 3600
+
+    class Run:
+        id = "nifty-60m"
+        source = Source()
+
+        def mode(self):
+            return PAPER
+
+    verdict = type("V", (), {
+        "signal": "BULL",
+        "previous_signal": "BULL",
+        "signal_candle": {"time": "2026-11-27 19:15:00"},
+    })()
+
+    assert engine.exit_on_signal(verdict, Run(), {"exit": "flip", "max_hold": 20}) is None
+
+
 # ---------------------------------------------------------------------------
 # Order lifecycle: unresolved orders must resolve, not block for ever
 # ---------------------------------------------------------------------------

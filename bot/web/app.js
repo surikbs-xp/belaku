@@ -2649,10 +2649,20 @@ function renderBookBand(run, perf, accounts, columnKey) {
           <span class="book-band-foot-value ${open === 0 ? 'is-flat' : ''}">${escapeHtml(positionText)}</span>
         </span>
         <span class="book-band-foot-item" title="${escapeHtml(
-          'The signal is the only exit. There is no stop-loss and no trailing stop.')}">
+          'The signal is the only exit. There is no stop-loss and no trailing stop.'
+          + (run.max_hold > 0
+              ? ` A position is closed after ${run.max_hold} bars and re-entered on the next fresh signal.`
+              : ''))}">
           <span class="book-band-foot-label">Exit</span>
-          <span class="book-band-foot-value">${escapeHtml(run.exit === 'flat' ? 'NO_SIGNAL' : 'flip')}</span>
+          <span class="book-band-foot-value">${escapeHtml(run.exit === 'flat' ? 'NO_SIGNAL' : 'flip')}${
+            run.max_hold > 0 ? escapeHtml(` · ${run.max_hold} bars`) : ''}</span>
         </span>
+        ${run.filter_ma > 0 ? `
+        <span class="book-band-foot-item" title="${escapeHtml(
+          `Only trades with the trend: no longs below the ${run.filter_ma}-bar mean, no shorts above it.`)}">
+          <span class="book-band-foot-label">Filter</span>
+          <span class="book-band-foot-value">MA ${escapeHtml(String(run.filter_ma))}</span>
+        </span>` : ''}
         <span class="book-band-foot-item">
           <span class="book-band-foot-label">P&amp;L</span>
           <span class="book-band-foot-value ${pnlClass(pnl)}">${pnl === null ? '—' : signedInr(pnl)}</span>

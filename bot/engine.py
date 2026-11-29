@@ -604,8 +604,6 @@ class StrategyEngine:
             run.params if run is not None else strategy_params()
         )
         exit_rule = (resolved.get("exit") or "flip").strip().lower()
-        if not strategy.exits(verdict, exit_rule):
-            return None
 
         mode = run.mode() if run is not None else get_execution_mode()
         manager = get_order_manager()
@@ -616,12 +614,37 @@ class StrategyEngine:
         # Only a position in the contract being traded *and in this book* is this
         # method's business. Zero means none here; another book's position is not
         # this strategy's to close.
-        quantity = sum(
-            int(position["quantity"]) * int(position["position_key"])
+        open_positions = [
+            position
             for position in db.get_open_positions(mode=mode, strategy_id=book)
             if position["symbol"] == symbol
+        ]
+        quantity = sum(
+            int(position["quantity"]) * int(position["position_key"])
+            for position in open_positions
         )
         if quantity == 0:
+            return None
+
+        # The time exit is checked before the signal exit, and independently of
+        # it: a position that has been open too long is closed whether or not the
+        # pair still agrees. That is the point of the cap - the signal can stay
+        # in force for a whole trend, and riding it once is what the measurement
+        # said loses money.
+        #
+        # It reports no ``reverse_to``, so the caller goes flat and waits for the
+        # next fresh transition. Re-entering on the same bar would defeat the
+        # cap: the bar that closes the position is by definition still inside the
+        # trend that has already run its 20 bars.
+        max_hold = int(resolved.get("max_hold") or 0)
+        if max_hold > 0:
+            held = self._bars_held(open_positions, verdict, run)
+            if held is not None and held >= max_hold:
+                return self._time_exit(
+                    held, max_hold, quantity, symbol, mode, book, verdict
+                )
+
+        if not strategy.exits(verdict, exit_rule):
             return None
 
         # getattr because a verdict stand-in (a test double, or an older cached
@@ -1394,6 +1417,161 @@ class StrategyEngine:
             self._set_pending_signal(None, None, run)
         return {"ok": True, "signal": signal, "detail": verdict.detail, "action": action,
                 "result": result}
+
+    def _bars_held(
+        self,
+        positions: list[dict[str, Any]],
+        verdict: Any,
+        run: Optional[StrategyRun] = None,
+    ) -> Optional[int]:
+        """How many bars the oldest open position has been held, or None.
+
+        Counted from the position's own ``entry_time`` against the bar the
+        verdict was computed on, so it is a property of the trade rather than of
+        the process. A restart, a reconnect or a missed bar therefore cannot
+        reset the clock - which is the failure mode that would matter, because a
+        cap that silently restarts is a cap that never fires.
+
+        Returns None when the entry time cannot be read or the bar is unknown.
+        The caller then leaves the position alone: an unmeasurable hold must not
+        be treated as an expired one, or a bad timestamp would close a trade.
+        """
+        if not positions:
+            return None
+        candle = getattr(verdict, "signal_candle", None) or {}
+        bar_at = candle.get("time") if isinstance(candle, dict) else None
+        if not bar_at:
+            return None
+        try:
+            bar_time = datetime.fromisoformat(str(bar_at))
+        except (TypeError, ValueError):
+            return None
+        if bar_time.tzinfo is None:
+            bar_time = bar_time.replace(tzinfo=db.IST)
+
+        seconds = self._bar_seconds(run)
+        if not seconds:
+            return None
+
+        oldest = None
+        for position in positions:
+            try:
+                entered = datetime.fromisoformat(str(position["entry_time"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if entered.tzinfo is None:
+                entered = entered.replace(tzinfo=db.IST)
+            if oldest is None or entered < oldest:
+                oldest = entered
+        if oldest is None:
+            return None
+        return int((bar_time - oldest).total_seconds() // seconds)
+
+    def _bar_seconds(self, run: Optional[StrategyRun] = None) -> Optional[int]:
+        """The bar length of the series this run trades, in seconds."""
+        source = run.source if run is not None else None
+        seconds = getattr(source, "seconds", None)
+        if seconds:
+            return int(seconds)
+        return None
+
+    def _time_exit(
+        self,
+        held: int,
+        max_hold: int,
+        quantity: int,
+        symbol: str,
+        mode: str,
+        book: str,
+        verdict: Any,
+    ) -> dict[str, Any]:
+        """Close a position that has been open ``max_hold`` bars.
+
+        Reports no ``reverse_to``: the caller goes flat and waits for the next
+        fresh transition, which is what turns the cap into a re-entry on the
+        *next* signal rather than an immediate one on the bar that closed it.
+        """
+        candle = getattr(verdict, "signal_candle", None) or {}
+        bar_at = candle.get("time") if isinstance(candle, dict) else None
+        detail = (
+            f"held {held} bars (cap {max_hold}) on bar {bar_at or '?'}; "
+            f"closing {quantity:+d} in {symbol}"
+        )
+        log.warning("Time exit: %s", detail)
+
+        manager = get_order_manager()
+        result: Optional[ExecutionResult] = None
+        try:
+            result = manager.square_off(
+                reason="MAX_HOLD",
+                source="TIME_EXIT",
+                symbol=symbol,
+                mode=mode,
+                strategy_id=book,
+            )
+            log.warning("Time exit square-off: ok=%s %s", result.ok, result.reason)
+        except Exception:  # pragma: no cover - defensive
+            log.exception("Time exit square-off failed")
+
+        closed = int((result.details or {}).get("closed_positions") or 0) if result else 0
+        confirmed = bool(result and result.ok and closed > 0)
+        if not confirmed:
+            # Same contract as the signal exit: an unconfirmed close is retried
+            # on the next bar rather than reported as done.
+            log.error(
+                "Time exit NOT confirmed for %s; leaving the position open and retrying",
+                symbol,
+            )
+            with self._lock:
+                self.state.last_error = (
+                    f"time exit unconfirmed: "
+                    f"{result.reason if result else 'square-off raised'}"
+                )
+            return {
+                "kind": "MAX_HOLD",
+                "detail": detail,
+                "symbol": symbol,
+                "confirmed": False,
+                "square_off_ok": False,
+                "square_off_reason": result.reason if result else "square-off raised",
+                "closed_positions": closed,
+                "paused": getattr(manager, "paused", False),
+            }
+
+        _trade_alert(
+            "TRADE_CLOSED",
+            f"{symbol} closed after {held} bars: {detail}",
+            severity="warning",
+            symbol=symbol,
+            fields={
+                "strategy": book,
+                "venue": mode,
+                "symbol": symbol,
+                "action": "EXIT",
+                "quantity": quantity,
+                "bar": bar_at,
+                "reason": f"max hold {max_hold}",
+            },
+        )
+
+        with self._lock:
+            self._breach = risk.Breach(
+                kind="MAX_HOLD",
+                symbol=symbol,
+                points=None,
+                detail=detail,
+            )
+        return {
+            "kind": "MAX_HOLD",
+            "detail": detail,
+            "symbol": symbol,
+            "confirmed": True,
+            "square_off_ok": True,
+            "closed_positions": closed,
+            "held_bars": held,
+            "max_hold": max_hold,
+            "paused": getattr(manager, "paused", False),
+        }
 
     def _position_needs_action(
         self, direction: int, run: Optional[StrategyRun] = None

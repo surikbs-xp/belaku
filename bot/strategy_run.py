@@ -363,6 +363,11 @@ class StrategyRun:
             # filter at all, because the label is what the operator trusts.
             "filter_adx": self.params.get("filter_adx", 0.0),
             "filter_ma": self.params.get("filter_ma", 0),
+            # The hold cap is an exit rule, so it belongs beside the exit rather
+            # than with the entry filters. A book that closes after 20 bars and
+            # one that holds until the flip are different strategies, and the
+            # dashboard must not show them as the same.
+            "max_hold": self.params.get("max_hold", 0),
             # The mode this book would trade if the bot were armed, and the mode
             # it is trading now. The dashboard needs both: "live" on a bot still
             # in PAPER would otherwise read as "this is placing real orders".

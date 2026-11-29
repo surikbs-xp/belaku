@@ -187,20 +187,38 @@ also explains why two strategies in one contract can cancel each other.
 | `STRATEGY_<n>_ENABLED` | `1` | `0` configures it without starting it. |
 | `STRATEGY_<n>_LIVE` | `0` | Initial LIVE/PAPER choice; the dashboard toggle persists it. |
 | `STRATEGY_<n>_FILTER_ADX` | *(off)* | Only enter when ADX(14) exceeds this. |
-| `STRATEGY_<n>_FILTER_MA` | *(off)* | Only enter on the trend's side of this SMA. |
+| `STRATEGY_<n>_FILTER_MA` | `100` for the 60m book, off for 15m | Only enter on the trend's side of this SMA. |
+| `STRATEGY_<n>_MAX_HOLD` | `20` for the 60m book, off for 15m | Close after this many bars, then wait for the next fresh signal. |
 
 There is no stop-loss to configure. Neither book carries an initial stop or a
 trailing stop: the signal is the only exit, so `STRATEGY_<n>_STOP_LOSS` and the
 `TRAIL_*` keys no longer exist. See
 [why there is no trail](./multi-strategy.md#why-there-is-no-trail).
 
-**Neither filter is recommended.** Measured on three years of NIFTY 60-minute
-bars, ADX makes the net monotonically worse — ADX>15 drops it from ₹160,318 to
-₹92,221, and ADX>18 or higher loses money outright. It raises the win rate at
-high thresholds only by removing the large winners too. MA50 is the one filter
-that helped (₹247,679, 51.7% win) and it is still a fit rather than an edge:
-negative second half, a confidence interval that includes zero, and 48% of gross
-profit in a single trade. See [Backtesting](./backtesting.md) for the numbers.
+`MAX_HOLD` is a **time** exit, not a price stop, and that distinction is why it
+works where a stop does not. A 60-minute NIFTY bar ranges about 129 points, so
+any stop tight enough to cap a loss sits inside the bar's own noise: measured on
+three years of bars, a stop was overshot by a mean of 49 points and filled at its
+own price on 1% of exits. A time exit has no fill to be gamed — it closes at the
+bar's close, a price that actually traded.
+
+What it buys is re-entry. Without a cap, 178 of 226 trades ran past 20 bars and
+the profit sat in the long tail; with the cap the same trend is harvested
+repeatedly instead of ridden once. Trade count rises 63% and gross per trade
+rises from +12.88 to +26.78 points, which more than pays for the extra round
+trips. It is the largest single contributor to the 60m book's result.
+
+**The 60m book ships with both filters on; the 15m book ships with neither.**
+Both were measured on 60-minute bars and make the 15-minute book *worse*
+(−₹4,99,572 to −₹6,87,941 over three years). The mechanism is arithmetic: a
+15-minute bar ranges about 40 points against a fixed 7.36-point round-trip cost,
+so the cost is 18% of the bar rather than 6%, and no exit rule fixes a cost that
+large.
+
+**ADX is not recommended.** Measured on three years of NIFTY 60-minute bars, it
+makes the net monotonically worse — ADX>15 drops it from ₹160,318 to ₹92,221, and
+ADX>18 or higher loses money outright. It raises the win rate at high thresholds
+only by removing the large winners too.
 
 Both filters gate **entries only**. An open position is still closed by the exit
 rule, because a filter that blocked an exit would hold a losing trade through the
