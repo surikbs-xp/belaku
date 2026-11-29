@@ -1,0 +1,83 @@
+name: Backtest 15m
+
+# Temporary: measure the 15-minute book on real Kite history.
+#
+# The Kite access token only exists as a repository secret, and the local
+# checkout's copy is expired, so the only place a 3-year 15-minute pull can run
+# is here. Delete this workflow once the numbers are recorded.
+
+on:
+  workflow_dispatch:
+    inputs:
+      interval:
+        description: 'Bar interval to test'
+        type: choice
+        options: [15minute, 60minute]
+        default: 15minute
+      years:
+        description: 'Years of history'
+        type: string
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Write Kite credentials
+        env:
+          KITE_API_KEY: ${{ secrets.KITE_API_KEY }}
+          KITE_API_SECRET: ${{ secrets.KITE_API_SECRET }}
+          KITE_ACCESS_TOKEN: ${{ secrets.KITE_ACCESS_TOKEN }}
+        run: |
+          umask 077
+          : > bot/.env
+          for name in KITE_API_KEY KITE_API_SECRET KITE_ACCESS_TOKEN; do
+            value="$(printenv "$name" || true)"
+            if [ -n "$value" ]; then
+              printf '%s=%s\n' "$name" "$value" >> bot/.env
+            fi
+          done
+          echo "Wrote $(wc -l < bot/.env) credential lines"
+
+      - name: Verify the token
+        run: |
+          cd bot
+          python -c "
+          import sys; sys.path.insert(0, '.')
+          import kite_client
+          s = kite_client.get_client().auth_status()
+          print('authenticated:', s.get('authenticated'), s.get('detail'))
+          sys.exit(0 if s.get('authenticated') else 1)
+          "
+
+      - name: Backtest
+        run: |
+          cd bot
+          python ../scripts/backtest.py \
+            --interval "${{ inputs.interval }}" \
+            --years "${{ inputs.years }}" \
+            --exit flip \
+            --cache "$RUNNER_TEMP/bars.json" 2>&1 | tee "$RUNNER_TEMP/out.txt"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-${{ inputs.interval }}
+          path: |
+            ${{ runner.temp }}/out.txt
+            ${{ runner.temp }}/bars.json
+          retention-days: 7
