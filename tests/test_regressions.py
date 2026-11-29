@@ -9646,6 +9646,11 @@ def test_a_position_is_opened_with_no_stop_level(monkeypatch, tmp_path) -> None:
     """
     use_test_database(monkeypatch, tmp_path)
     monkeypatch.setattr(order_manager, "get_execution_mode", lambda: PAPER)
+    # The order manager refuses an entry outside market hours, and this test is
+    # about the ledger row rather than about the session gate. Without the stub
+    # it passes Monday to Friday and fails every weekend - which is exactly how
+    # it behaved: green locally on a Friday, red in CI on a Saturday.
+    monkeypatch.setattr(order_manager, "is_market_open", lambda: True)
     monkeypatch.setattr(
         order_manager, "settings",
         SimpleNamespace(
