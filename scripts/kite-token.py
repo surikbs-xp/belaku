@@ -92,13 +92,22 @@ def exchange(api_key: str, api_secret: str, request_token: str) -> str:
     checksum = hashlib.sha256(
         f"{api_key}{request_token}{api_secret}".encode()
     ).hexdigest()
-    body = json.dumps(
+    # Form-encoded, not JSON. Kite's session endpoint only parses a form body;
+    # given JSON it reads no fields at all and reports the first validation
+    # failure it hits - "`api_key` should be minimum 6 characters in length" -
+    # which sends you looking for a broken key when the real problem is the
+    # encoding. With a form body the same bad token correctly reports
+    # "Token is invalid or has expired."
+    body = urllib.parse.urlencode(
         {"api_key": api_key, "request_token": request_token, "checksum": checksum}
     ).encode()
     request = urllib.request.Request(
         "https://api.kite.trade/session/token",
         data=body,
-        headers={"Content-Type": "application/json", "X-Kite-Version": "3"},
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Kite-Version": "3",
+        },
         method="POST",
     )
     try:
