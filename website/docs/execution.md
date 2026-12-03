@@ -56,11 +56,11 @@ timeframe moved to 15 minutes, because they arrive around 13 minutes old.
 | Market data | Real (Kite) | Real (Kite) |
 | Signal | Each book's own series, closed bar | Each book's own series, closed bar |
 | Orders | Simulated locally | Sent to Zerodha |
-| Instrument traded | The Nifty future | The Nifty future |
-| Fills | The future's own last price | The broker's fill |
-| Outside NSE hours | Refused, never simulated | Refused, never auto-executes |
-| Contract selection | Expiry calendar | Kite's instrument dump, same 5-day window |
-| Marked at | The future's own last price | The future's own last price |
+| Instrument traded | Configured future (NIFTY or SILVERMIC) | NIFTY future |
+| Fills | The contract's own last price | The broker's fill |
+| Outside exchange hours | Refused, never simulated | Refused, never auto-executes |
+| Contract selection | Exchange-specific contract resolver | Kite's instrument dump |
+| Marked at | The contract's own last price | The future's own last price |
 | Positions | Isolated by `mode` column | Isolated by `mode` column |
 | Requires token | **Yes** | Yes |
 | Requires confirmation | No | Yes, `confirm=true` |
@@ -68,7 +68,10 @@ timeframe moved to 15 minutes, because they arrive around 13 minutes old.
 PAPER mocks *orders*, not market data. The strategy runs identically in both
 modes — only execution differs.
 
-Both strategies execute on the **NIFTY future**; only the signal series differs.
+The LIVE column describes the NIFTY books only. SILVERMIC books are PAPER-only;
+MCX live order routing and holiday-calendar handling are not enabled.
+
+Both NIFTY strategies execute on the **NIFTY future**; only the signal series differs.
 GIFT NIFTY 15m reads the GIFT NIFTY index and NIFTY 60m reads the NIFTY spot
 index, and each settles its own book on its own closed bar. GIFT NIFTY is a
 non-tradeable index, so it is a signal source only — the only thing ever ordered
@@ -248,7 +251,7 @@ closed. On the first in-session bar, the signal must still agree before the
 latched entry is placed. An overnight position is reconciled on that same
 in-session bar.
 
-## Two strategies, one instrument
+## NIFTY books, one instrument
 
 Both strategies execute on the **NIFTY future**. Only the signal series and the
 timeframe differ:
@@ -263,7 +266,7 @@ timeframe differ:
 | Modes | PAPER or LIVE | PAPER or LIVE |
 
 GIFT NIFTY is a non-tradeable index, so it is a **signal source only** — the only
-thing ever ordered is the future. Both books follow the same state rule on their
+thing ever ordered for either NIFTY book is the future. Both books follow the same state rule on their
 own closed bars:
 
 | | Both books |
@@ -281,6 +284,28 @@ broker's net position — squaring off one book can never close the other's leg.
 Both books act only inside the NSE session. GIFT NIFTY quotes outside it, but the
 GIFT 15m strategy must not generate or execute a trade outside the permitted
 session, and neither may the NIFTY 60m strategy.
+
+## SILVERMIC books (PAPER only)
+
+The two MCX books use the same front-month `SILVERMIC` future for both Kite
+history and simulated execution. The 60-minute source is aggregated from
+15-minute MCX history and aligned to the 09:00 session open.
+
+| | SILVERMIC 15m | SILVERMIC 60m |
+|---|---|---|
+| Signal and execution | Same `MCX:SILVERMIC…FUT` | Same `MCX:SILVERMIC…FUT` |
+| Exit rule | `flat` | `flip` |
+| MA entry filter | off | SMA 100 |
+| Size | 1 lot | 1 lot |
+| Mode | PAPER only | PAPER only |
+
+Contract selection, expiry and lot size come from Kite's `MCX` instrument dump.
+MCX's close is 23:30 IST during US daylight time and 23:55 otherwise; the app
+does not yet bundle an MCX holiday calendar, so the session gate is weekday/time
+only. Before a Silver paper fill, Kite must also return a quote timestamped within
+10 minutes. This prevents a weekend or exchange holiday's stale last price from
+being treated as an executable price. The dashboard cannot switch these books
+to LIVE; live MCX routing is intentionally not implemented.
 
 The gate is applied to the **signal series**, not only to order placement: a bar
 that closes outside 09:15–15:30 never reaches the strategy. GIFT Nifty quotes ~20

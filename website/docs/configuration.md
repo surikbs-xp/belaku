@@ -162,7 +162,7 @@ so `DB_PATH`, `LOG_FILE` and `HOLIDAY_CACHE_PATH` must all point at `/data`.
 | Variable | Default | Notes |
 |---|---|---|
 | `GIFT_CANDLE_INTERVAL` | `60minute` | Bar interval for the signal feed. Kite's valid names are `minute`, `3minute`, `5minute`, `10minute`, `15minute`, `30minute`, `60minute`, `day` — `1minute` is rejected and silently returns no bars. |
-| `STRATEGY_EXIT` | `flip` | Legacy fallback only. The built-in GIFT 15m and NIFTY 60m books have their own fixed exit rules; this variable does not override them. See [Strategy](./strategy.md#exit-rules). |
+| `STRATEGY_EXIT` | `flip` | Legacy fallback only. Built-in books have fixed exit rules; this variable does not override them. See [Strategy](./strategy.md#exit-rules). |
 | `STRATEGY_PSAR_START` | `0.02` | PSAR step. |
 | `STRATEGY_PSAR_INCREMENT` | `0.02` | PSAR increment. |
 | `STRATEGY_PSAR_MAXIMUM` | `0.2` | PSAR ceiling. |
@@ -172,20 +172,23 @@ reintroduce the vote this strategy deliberately does not have.
 
 ## Strategies
 
-Two strategies run: **GIFT NIFTY 15m** and **NIFTY 60m**, each configured with
-`STRATEGY_<n>_*` — see [Running multiple strategies](./multi-strategy.md), which
-also explains why two strategies in one contract can cancel each other.
+Four books run: **GIFT NIFTY 15m**, **NIFTY 60m**, **SILVERMIC 15m** and
+**SILVERMIC 60m**. The two Silver books are one lot each and PAPER-only. Their
+data requires authenticated Kite MCX instruments/history; the bot does not
+bundle an MCX holiday calendar, so it only uses weekday/session-time gating and
+requires a fresh quote before a simulated fill. See
+[Running multiple strategies](./multi-strategy.md).
 
 | Variable | Default | Notes |
 |---|---|---|
 | `STRATEGY_ID` | `Surikbs` | Which ledger book this process trades. Must match the rows in the database. |
-| `STRATEGY_<n>_SOURCE` | `gift` for 1; required above | `gift` or `nifty`. |
-| `STRATEGY_<n>_ID` | `Surikbs` for 1; required above | Ledger book; must be unique. |
-| `STRATEGY_<n>_INTERVAL` | `60minute` | Bar interval for that strategy. |
-| `STRATEGY_<n>_EXIT` | `flip` | `flip` or `flat`. |
-| `STRATEGY_<n>_LOTS` | `1` | Position size for that run. |
+| `STRATEGY_<n>_SOURCE` | Fixed by book | `gift`, `nifty` or MCX `silvermic`; do not override the built-in source. |
+| `STRATEGY_<n>_ID` | Fixed for Silver | NIFTY ledger id; Silver ids are reserved and fixed. |
+| `STRATEGY_<n>_INTERVAL` | Fixed by book | GIFT/NIFTY/SILVERMIC interval is defined by the strategy. |
+| `STRATEGY_<n>_EXIT` | Fixed by book | `flat` or `flip`; defined by the strategy. |
+| `STRATEGY_<n>_LOTS` | `1` | NIFTY size is configurable; SILVERMIC is fixed at one lot per book. |
 | `STRATEGY_<n>_ENABLED` | `1` | `0` configures it without starting it. |
-| `STRATEGY_<n>_LIVE` | `0` | Initial LIVE/PAPER choice; the dashboard toggle persists it. |
+| `STRATEGY_<n>_LIVE` | `0` | NIFTY initial LIVE/PAPER choice; Silver books ignore it and cannot be armed LIVE. |
 | `STRATEGY_<n>_FILTER_ADX` | *(off)* | Only enter when ADX(14) exceeds this. |
 | `STRATEGY_<n>_FILTER_MA` | `100` for the 60m book, off for 15m | Only enter on the trend's side of this SMA. |
 | `STRATEGY_<n>_MAX_HOLD` | off (`0`) | Optional time exit after this many trading bars. |
@@ -307,13 +310,10 @@ only exit, so a single loss is not capped by a level. `MAX_DAILY_LOSS` blocks ne
 entries once the day's settled loss reaches it, and never flattens an open
 position.
 
-It is a **portfolio** budget, not a per-book size. Both books trade the same
-contract, so the limit is shared: with two books enabled and `MAX_OPEN_LOTS=1`,
-the first book to enter consumes the whole budget and the second is refused on
-every signal with `2 lots would exceed MAX_OPEN_LOTS=1`. That looks exactly like
-a strategy that has stopped working — the book evaluates, reports its signal, and
-never places an order. The budget must be at least the sum of the enabled books'
-sizes, and `config.validate()` warns at startup when it is not.
+The cap is applied per actual contract. The two NIFTY books share one NIFTY
+budget and the two SILVERMIC books share one MCX budget; unrelated contracts do
+not consume each other's allowance. `config.validate()` warns if an enabled
+contract group needs more lots than the configured cap.
 
 `STOP_LOSS_POINTS`, `TRAILING_STOP_ENABLED`, `TRAILING_INITIAL_POINTS`,
 `TRAILING_STEP_POINTS`, `TRAILING_TIGHTEN_AT_POINTS`, `TRAILING_TIGHT_POINTS`,

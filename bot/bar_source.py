@@ -52,13 +52,20 @@ HISTORY_BARS = 400
 # disagree about when the exchange is open.
 SESSION_OPEN = datetime_time(*kite_client.MARKET_OPEN)
 SESSION_CLOSE = datetime_time(*kite_client.MARKET_CLOSE)
+MCX_SESSION_OPEN = datetime_time(9, 0)
 
 # How far before the open a bar may close and still count as pre-market. See
 # :func:`premarket_bars` for why this is bounded rather than open-ended.
 PREMARKET_WINDOW_SECONDS = 3600
 
 
-def bar_in_session(bar_at: Any, seconds: int) -> bool:
+def bar_in_session(
+    bar_at: Any,
+    seconds: int,
+    *,
+    session_open: datetime_time = SESSION_OPEN,
+    session_close: datetime_time = SESSION_CLOSE,
+) -> bool:
     """Whether the bar timestamped ``bar_at`` overlaps the NSE session.
 
     A bar timestamp is its *open*, so the test is an overlap rather than a
@@ -95,12 +102,24 @@ def bar_in_session(bar_at: Any, seconds: int) -> bool:
         return True
     opened_at = opened.time()
     closed_at = (opened + timedelta(seconds=seconds)).time()
-    return opened_at < SESSION_CLOSE and closed_at >= SESSION_OPEN
+    return opened_at < session_close and closed_at >= session_open
 
 
-def session_bars(candles: list[dict[str, Any]], seconds: int) -> list[dict[str, Any]]:
+def session_bars(
+    candles: list[dict[str, Any]],
+    seconds: int,
+    *,
+    session_open: datetime_time = SESSION_OPEN,
+    session_close: datetime_time = SESSION_CLOSE,
+) -> list[dict[str, Any]]:
     """``candles`` restricted to the bars that overlap the NSE session."""
-    return [c for c in candles if bar_in_session(c.get("time"), seconds)]
+    return [
+        c for c in candles
+        if bar_in_session(
+            c.get("time"), seconds,
+            session_open=session_open, session_close=session_close,
+        )
+    ]
 
 
 def premarket_bars(
@@ -253,7 +272,10 @@ def trading_bars_between(
 
 
 def align_to_session(
-    candles: list[dict[str, Any]], seconds: int
+    candles: list[dict[str, Any]],
+    seconds: int,
+    *,
+    session_open: datetime_time = SESSION_OPEN,
 ) -> list[dict[str, Any]]:
     """Re-bucket ``candles`` onto session-aligned boundaries.
 
@@ -289,7 +311,9 @@ def align_to_session(
             opened = datetime.fromisoformat(str(candle["time"]))
         except (KeyError, TypeError, ValueError):
             continue
-        start = bucket_start(opened, seconds).isoformat(sep=" ")
+        anchor = datetime.combine(opened.date(), session_open)
+        bucket_index = int((opened - anchor).total_seconds() // seconds)
+        start = (anchor + timedelta(seconds=bucket_index * seconds)).isoformat(sep=" ")
         bucket = buckets.get(start)
         if bucket is None:
             buckets[start] = {
@@ -692,7 +716,7 @@ class NiftyBarSource:
                 "last_refresh_at": self._at.isoformat() if self._at else None,
                 "failures": self._failures,
                 "error": self._last_error,
-                "tradeable": False,
+                "tradeable": True,
             }
 
 
@@ -707,13 +731,188 @@ def build_source(kind: str, interval: Optional[str] = None) -> BarSource:
         return GiftBarSource()
     if name in {"nifty", "nifty50", "nse:nifty 50"}:
         return NiftyBarSource(interval)
-    raise ValueError(f"Unknown bar source {kind!r}; expected 'gift' or 'nifty'")
+    if name in {"silvermic", "silver-micro", "mcx:silvermic"}:
+        return SilverMicroBarSource(interval)
+    raise ValueError(f"Unknown bar source {kind!r}; expected 'gift', 'nifty' or 'silvermic'")
+
+
+class SilverMicroBarSource:
+    """Closed SILVERMIC futures bars from Kite's MCX instrument dump/history."""
+
+    key = "MCX:SILVERMIC"
+    session_open = MCX_SESSION_OPEN
+
+    def __init__(
+        self,
+        interval: Optional[str] = None,
+        *,
+        bars: int = HISTORY_BARS,
+        client: Any = None,
+    ) -> None:
+        self.interval = interval or "15minute"
+        self._bars = max(50, int(bars))
+        self._client = client
+        self._lock = threading.RLock()
+        self._candles: list[dict[str, Any]] = []
+        self._at: Optional[datetime] = None
+        self._failures = 0
+        self._retry_at: Optional[datetime] = None
+        self._last_error: Optional[str] = None
+
+    @property
+    def seconds(self) -> int:
+        return interval_to_seconds(self.interval)
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            self._client = kite_client.get_client()
+        return self._client
+
+    def refresh_history(self, force: bool = False) -> int:
+        now = datetime.now(db.IST)
+        with self._lock:
+            if not force and self._at is not None:
+                if (now - self._at).total_seconds() < HISTORY_REFRESH_SECONDS:
+                    return len(self._candles)
+            if not force and self._retry_at is not None and now < self._retry_at:
+                return len(self._candles)
+
+        contract = self.client.silvermic_front_month_contract(now)
+        if not contract:
+            return self._failed(now, "No unexpired SILVERMIC future in Kite's MCX instruments")
+        try:
+            token = int(contract["instrument_token"])
+        except (KeyError, TypeError, ValueError):
+            return self._failed(now, "Kite returned an invalid SILVERMIC instrument token")
+
+        from_date = now - timedelta(seconds=self.seconds * self._bars * 4)
+        source_interval = "15minute" if self.seconds >= 3600 else self.interval
+        try:
+            rows = self.client.historical_data(
+                instrument_token=token,
+                from_date=from_date,
+                to_date=now,
+                interval=source_interval,
+            )
+        except Exception as exc:
+            return self._failed(now, f"Kite MCX history failed: {exc}")
+        if not rows:
+            return self._failed(now, "Kite returned no SILVERMIC history")
+
+        series = [
+            {
+                "time": row["date"].replace(tzinfo=None).isoformat(sep=" "),
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+            }
+            for row in rows
+            if row.get("date") is not None
+        ]
+        series.sort(key=lambda candle: candle["time"])
+        series = [
+            candle for candle in series
+            if silvermic_bar_in_session(candle.get("time"), interval_to_seconds(source_interval))
+        ]
+        series = align_to_session(
+            series, self.seconds, session_open=self.session_open
+        )
+        if series and self._is_forming(series[-1]["time"], now):
+            series.pop()
+        with self._lock:
+            self._candles = series[-self._bars:]
+            self._at = now
+            self._failures = 0
+            self._retry_at = None
+            self._last_error = None
+            return len(self._candles)
+
+    def _failed(self, now: datetime, reason: str) -> int:
+        with self._lock:
+            self._failures += 1
+            self._at = now
+            self._last_error = reason
+            self._retry_at = now + timedelta(
+                seconds=min(300, 30 * (2 ** (self._failures - 1)))
+            )
+            count = len(self._candles)
+        if self._failures == 1 or self._failures % 10 == 0:
+            log.warning("SILVERMIC history unavailable (%s); keeping %d bars", reason, count)
+        return count
+
+    def _is_forming(self, bar_at: str, now: datetime) -> bool:
+        try:
+            opened = datetime.fromisoformat(bar_at)
+        except ValueError:
+            return False
+        closed = opened + timedelta(seconds=self.seconds)
+        if closed.tzinfo is None:
+            closed = closed.replace(tzinfo=db.IST)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=db.IST)
+        return closed > now
+
+    def candles(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._candles)
+
+    def bar_count(self) -> int:
+        with self._lock:
+            return len(self._candles)
+
+    def start(self) -> bool:
+        self.refresh_history(force=True)
+        return self.bar_count() > 0
+
+    def stop(self, timeout: float = 5.0) -> None:
+        return None
+
+    def status(self) -> dict[str, Any]:
+        contract = self.client.silvermic_front_month_contract()
+        with self._lock:
+            return {
+                "source": type(self).__name__,
+                "symbol": str((contract or {}).get("tradingsymbol") or self.key),
+                "exchange": "MCX",
+                "interval": self.interval,
+                "seconds": self.seconds,
+                "bars": len(self._candles),
+                "last_bar_at": self._candles[-1]["time"] if self._candles else None,
+                "last_refresh_at": self._at.isoformat() if self._at else None,
+                "failures": self._failures,
+                "error": self._last_error,
+                "tradeable": False,
+                "mode": "PAPER",
+            }
+
+
+def silvermic_bar_in_session(bar_at: Any, seconds: int) -> bool:
+    """Keep weekday MCX bars that overlap its daylight-aware session.
+
+    The application does not bundle MCX holidays, so Silver books additionally
+    require a fresh MCX quote before placing a simulated fill.
+    """
+    try:
+        opened = datetime.fromisoformat(str(bar_at))
+    except (TypeError, ValueError):
+        return True
+    if opened.weekday() >= 5:
+        return False
+    close = kite_client.mcx_session_close(opened.replace(tzinfo=kite_client.IST))
+    return bar_in_session(
+        bar_at, seconds,
+        session_open=MCX_SESSION_OPEN,
+        session_close=close,
+    )
 
 
 __all__ = [
     "BarSource",
     "GiftBarSource",
     "NiftyBarSource",
+    "SilverMicroBarSource",
     "build_source",
     "NIFTY_SPOT_TOKEN",
     "NIFTY_SPOT_KEY",

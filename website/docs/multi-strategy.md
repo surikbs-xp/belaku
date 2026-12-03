@@ -2,61 +2,61 @@
 sidebar_position: 5
 ---
 
-# The two strategies
+# Strategy books
 
-The bot implements **exactly two** strategies. There is no third, and neither is
-optional. They run independently and simultaneously, each with its own signals,
-positions, orders, quantity and P&L — and each with its own LIVE/PAPER toggle,
-pause switch, manual BUY/SELL and square-off.
+The bot runs four configured books. Each has its own signals, positions, orders,
+quantity and P&L. The NIFTY books have independent LIVE/PAPER toggles; the
+SILVERMIC books are locked to PAPER while MCX live routing and holiday handling
+remain unvalidated.
 
-| | GIFT NIFTY 15m | NIFTY 60m |
-|---|---|---|
-| Signal source | `NSEIX:GIFT NIFTY` | `NSE:NIFTY 50` |
-| Timeframe | 15 minutes | 60 minutes |
-| Execution | NFO NIFTY future | NFO NIFTY future |
-| Exit rule | `flat` — closes on a confirmed `NO_SIGNAL` | `flip` — holds through `NO_SIGNAL` |
-| Stop-loss | none | none |
+| | GIFT NIFTY 15m | NIFTY 60m | SILVERMIC 15m | SILVERMIC 60m |
+|---|---|---|---|---|
+| Signal source | `NSEIX:GIFT NIFTY` | `NSE:NIFTY 50` | MCX SILVERMIC future | MCX SILVERMIC future |
+| Timeframe | 15 minutes | 60 minutes | 15 minutes | 60 minutes |
+| Execution | NFO NIFTY future | NFO NIFTY future | Same MCX SILVERMIC future | Same MCX SILVERMIC future |
+| Exit rule | `flat` | `flip` | `flat` | `flip` |
+| MA entry filter | off | SMA 100 | off | SMA 100 |
+| Size | configurable | configurable | 1 lot | 1 lot |
+| Mode | PAPER/LIVE | PAPER/LIVE | PAPER only | PAPER only |
+| Stop-loss | none | none | none | none |
 
-Neither book carries a stop-loss or a trailing stop. The signal is the only exit,
+None of the four books carries a stop-loss or a trailing stop. The signal is the only exit,
 so nothing is placed at the broker to close a position and there is no level to
 measure. See [why there is no trail](#why-there-is-no-trail).
 
 ## These are the specification, not defaults
 
 The source, timeframe, exit rule and display name come from the code, not from
-the environment. A `.env` that set `STRATEGY_3_INTERVAL=60minute` silently moved
-the 15-minute book onto 60-minute bars.
+the environment. SILVERMIC ids, size and PAPER-only mode are fixed so an old
+`STRATEGY_3_*` variable cannot redirect or arm the new commodity book.
 
 `STRATEGY_<n>_*` still tunes the operational knobs:
 
 | Key | Meaning |
-|---|---|
-| `STRATEGY_<n>_ID` | The ledger book. Must be unique — see below. |
-| `STRATEGY_<n>_LOTS` | Position size for this book. |
+|---|---|---|---|---|
+| `STRATEGY_<n>_ID` | NIFTY ledger book id. Silver ids are fixed. |
+| `STRATEGY_<n>_LOTS` | NIFTY position size. Silver books are fixed at one lot. |
 | `STRATEGY_<n>_ENABLED` | `0` leaves it configured but not started. |
-| `STRATEGY_<n>_LIVE` | Initial LIVE/PAPER choice. Default `0`; the dashboard toggle persists the operator's choice. |
+| `STRATEGY_<n>_LIVE` | NIFTY initial mode. Silver ignores this setting and cannot be switched to LIVE. |
 | `STRATEGY_<n>_FILTER_ADX` | Optional entry gate on trend strength. |
 | `STRATEGY_<n>_FILTER_MA` | Optional entry gate on the trend's side of an SMA. |
 
-`<n>` is `1` for the GIFT book and `2` for the NIFTY book. Anything numbered above
-2 is ignored — there is no third strategy to configure.
+`<n>` is 1–4 in the table order above. The Silver entries at 3 and 4 are
+reserved; their instrument identity and one-lot PAPER mode cannot be overridden.
 
 :::warning[Numbering is a label, not a position]
-A deployment that declared `STRATEGY_2_*` and `STRATEGY_3_*` and left
-`STRATEGY_1_*` unset used to get **three** books: an implied first book from the
-flat keys, plus the two declared ones. The operator had configured two strategies
-and the dashboard showed three, with a GIFT book nobody asked for — and because
-the implied book took its interval from `GIFT_CANDLE_INTERVAL`, it read the same
-series as a real book at a different timeframe.
+A deployment that left `STRATEGY_1_*` unset used to get an implied GIFT book
+from flat keys. The built-in set is now explicit, and old variables at 3/4 are
+treated as operational flags only; they cannot change the Silver contracts.
 
-There are now always exactly two books, whatever the environment says.
+The engine logs all enabled books at startup.
 :::
 
 The engine logs the books it built at startup, so the resolved set is never a
 guess:
 
 ```
-Strategy books (2): gift-15m [GiftBarSource 15minute], nifty-60m [NiftyBarSource 60minute]
+Strategy books (4): gift-15m [GiftBarSource 15minute], nifty-60m [NiftyBarSource 60minute], silvermic-15m [SilverMicroBarSource 15minute], silvermic-60m [SilverMicroBarSource 60minute]
 ```
 
 ## Why there is no trail
@@ -88,9 +88,9 @@ configuration tested that was positive in every calendar year.
 
 ## Independent LIVE / PAPER
 
-Each book has its own LIVE/PAPER switch, independent of the other and of the
-process-wide `EXECUTION_MODE`. The dashboard toggle persists the choice across
-restarts.
+Each NIFTY book has its own LIVE/PAPER switch, independent of the other and of
+the process-wide `EXECUTION_MODE`. The dashboard toggle persists the choice
+across restarts. SILVERMIC books are fixed to PAPER and cannot be armed LIVE.
 
 - **PAPER → LIVE** requires confirmation and the same pre-flight the global
   switch enforces. It never executes an existing paper position: the live book
@@ -129,7 +129,9 @@ the dashboard shows which gate refused instead of a bare missing signal.
 
 ## The thing that makes this dangerous
 
-Two strategies trade the **same front-month NIFTY future**. There is only one.
+The two NIFTY books trade the **same front-month NIFTY future**, and the two
+Silver books use the same front-month SILVERMIC contract within MCX. Each pair
+must be treated as one netted broker position per contract.
 Zerodha reports **one netted position per contract**, which means:
 
 ```
@@ -147,9 +149,9 @@ and only the third is obvious:
 3. **The broker reconciliation stops detecting drift.** It compares ledger net to
    broker net; with opposing books those agree by construction.
 
-The bot therefore enforces a portfolio rule: **two strategies may never hold
-opposing positions in the same contract.** An intended long is refused while
-another book holds a short, and the refusal names the book.
+The bot therefore enforces a portfolio rule: **books may never hold opposing
+positions in the same contract.** An intended long is refused while another
+book holds a short, and the refusal names the book.
 
 ```mermaid
 graph TB
@@ -161,8 +163,8 @@ graph TB
 
 Other rules in the same place:
 
-- **`MAX_OPEN_LOTS` is a portfolio budget.** Two runs at the per-run limit would
-  otherwise double the configured exposure.
+- **`MAX_OPEN_LOTS` applies per contract.** NIFTY books share the NIFTY budget;
+  SILVERMIC books share the MCX contract budget.
 - **Exits are never blocked.** A trapped position is worse than an over-sized
   one, and refusing a square-off would trap every book at once.
 - **`PANIC` is deliberately unscoped.** The operator's square-off closes every
@@ -170,8 +172,8 @@ Other rules in the same place:
 
 ## Ledger attribution
 
-Every row — position, order, trade, signal — carries a `strategy_id`. That is what
-separates the books, because the symbol cannot: both are `NIFTY26NOVFUT`.
+Every row — position, order, trade, signal — carries a `strategy_id`. That is what separates books that share a contract, such as the
+two NIFTY books on `NIFTY26NOVFUT`.
 
 - `get_open_positions(strategy_id=…)` is used by everything that decides something
   for one book. Omitting it returns the whole portfolio, which is only correct for

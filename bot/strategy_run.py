@@ -133,6 +133,7 @@ class StrategyRun:
         display_name: Optional[str] = None,
         enabled: bool = True,
         live: bool = False,
+        paper_only: bool = False,
     ) -> None:
         self.id = (strategy_id or db.DEFAULT_STRATEGY_ID).strip() or db.DEFAULT_STRATEGY_ID
         self.source = source
@@ -144,6 +145,7 @@ class StrategyRun:
         # off for the same reason as the config default: an unset flag must not
         # be what arms a book.
         self.live = bool(live)
+        self.paper_only = bool(paper_only)
         self.state = RunState()
 
         self._pending_signal: Optional[str] = None
@@ -189,6 +191,8 @@ class StrategyRun:
         target = str(mode).strip().upper()
         if target not in {LIVE, PAPER}:
             raise ValueError(f"mode must be one of {[PAPER, LIVE]}")
+        if self.paper_only and target == LIVE:
+            raise ValueError(f"{self.id} is PAPER-only")
         db.set_settings({self.mode_key: target})
         self.live = target == LIVE
         log.warning("Book %s mode -> %s", self.id, target)
@@ -209,6 +213,8 @@ class StrategyRun:
         """
         from config import LIVE, PAPER
 
+        if self.paper_only:
+            return PAPER
         stored = self.stored_mode()
         if stored is not None:
             return stored
@@ -372,7 +378,9 @@ class StrategyRun:
             # it is trading now. The dashboard needs both: "live" on a bot still
             # in PAPER would otherwise read as "this is placing real orders".
             "live": self.live,
+            "paper_only": self.paper_only,
             "mode": self.mode(),
+            "execution_symbol": self._execution_symbol(),
             # The close the verdict was computed on. Without it the levels in
             # state.last_values cannot be turned into a distance-to-flip, which
             # is the only thing that makes them actionable.
@@ -380,6 +388,15 @@ class StrategyRun:
             "state": state,
             "source": self.source.status(),
         }
+
+    def _execution_symbol(self) -> str:
+        try:
+            from order_manager import get_order_manager
+
+            return get_order_manager().current_symbol(strategy_id=self.id)
+        except Exception as exc:  # pragma: no cover - display fallback
+            log.warning("Could not resolve %s execution symbol: %s", self.id, exc)
+            return ""
 
     def open_units(self) -> int:
         """Signed units this book holds in its own ledger and its own mode."""

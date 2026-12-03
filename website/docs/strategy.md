@@ -129,12 +129,12 @@ bar it boots into has `previous_signal == signal`, so it is not a transition. An
 entry owed from *before* the restart is the exception — it was latched by a bar
 this bot did observe, so it is a real signal rather than a boot-time guess.
 
-The rule is applied to **both books and both modes**, and both run it inside the
-NSE session only. GIFT NIFTY quotes outside it, but the GIFT 15m strategy must
+The rule is applied to **both NIFTY books and both modes**, and both run it
+inside the NSE session only. GIFT NIFTY quotes outside it, but the GIFT 15m strategy must
 not generate or execute a trade outside the permitted session, and neither may
-the NIFTY 60m strategy. See
-[Execution](/execution#two-strategies-one-instrument) for how the two books
-differ.
+the NIFTY 60m strategy. The SILVERMIC books use the MCX session gate and remain
+PAPER-only. See [Execution](/execution#nifty-books-one-instrument) for how the
+NIFTY books differ.
 
 The session gate is applied to the **signal series itself**, not only to order
 placement. A bar that closes outside 09:15–15:30 never reaches the strategy, so

@@ -354,21 +354,29 @@ def validate() -> list[str]:
             )
     except Exception:  # pragma: no cover - defensive
         pass
-    # MAX_OPEN_LOTS is a *portfolio* budget shared by every book, not a per-book
-    # size. With two books enabled and a budget of one lot, the first book to
-    # enter consumes the whole budget and the second is refused on every signal
-    # with "2 lots would exceed MAX_OPEN_LOTS=1" - which on the dashboard is
-    # indistinguishable from a strategy that has stopped working. The books are
-    # specified as independent, so the budget has to be able to fund both.
+    # The lot guard is applied to each actual contract, not across unrelated
+    # exchanges. Signal books for one contract share a budget; NIFTY and MCX
+    # SILVERMIC do not consume each other's contract limits.
     try:
         enabled = [cfg for cfg in strategy_configs() if cfg.enabled]
-        needed = sum(max(1, int(cfg.lots or 1)) for cfg in enabled)
-        if enabled and settings.max_open_lots < needed:
+        needed_by_contract: dict[str, int] = {}
+        for cfg in enabled:
+            contract_group = "MCX:SILVERMIC" if cfg.source == "silvermic" else "NFO:NIFTY"
+            needed_by_contract[contract_group] = (
+                needed_by_contract.get(contract_group, 0) + max(1, int(cfg.lots or 1))
+            )
+        underfunded = {
+            contract: lots for contract, lots in needed_by_contract.items()
+            if settings.max_open_lots < lots
+        }
+        if underfunded:
+            detail = ", ".join(
+                f"{contract} needs {lots} lots"
+                for contract, lots in sorted(underfunded.items())
+            )
             warnings.append(
-                f"MAX_OPEN_LOTS={settings.max_open_lots} cannot fund "
-                f"{len(enabled)} enabled book(s) needing {needed} lot(s) in total. "
-                "The budget is shared by every strategy, so the books will refuse "
-                "each other's entries. Raise MAX_OPEN_LOTS or disable a book."
+                f"MAX_OPEN_LOTS={settings.max_open_lots} is below the enabled "
+                f"contract budget ({detail}). Raise MAX_OPEN_LOTS or disable a book."
             )
     except Exception:  # pragma: no cover - defensive
         pass
@@ -446,6 +454,9 @@ class StrategyConfig:
     # in paper, which is the safe direction: an unset flag must never be what
     # puts real money on a signal the operator has not thought about.
     live: bool = False
+    # MCX books are paper-only until MCX order routing, session calendars and
+    # production risk limits have been separately validated.
+    paper_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -462,6 +473,7 @@ class StrategyConfig:
             "max_hold": self.max_hold,
             "premarket": self.premarket,
             "live": self.live,
+            "paper_only": self.paper_only,
         }
 
     def strategy_params(self) -> dict[str, Any]:
@@ -484,27 +496,24 @@ class StrategyConfig:
 
 
 def strategy_configs() -> list[StrategyConfig]:
-    """The two strategies this bot runs. There are no others.
+    """The configured NIFTY and SILVERMIC strategy books.
 
     * **GIFT NIFTY 15m** - reads ``NSEIX:GIFT NIFTY`` on 15 minutes, exits on the
       first confirmed ``NO_SIGNAL`` bar.
     * **NIFTY 60m** - reads ``NSE:NIFTY 50`` on 60 minutes, exits on a flip.
 
     Neither carries a stop-loss or a trailing stop: the signal is the only exit.
-    Both execute on the NFO NIFTY future. The source, timeframe and exit rule are
-    the specification, so they come from
-    :data:`DEFAULT_STRATEGIES` rather than from the environment. A ``.env`` that
-    set ``STRATEGY_3_INTERVAL=60minute`` silently moved the 15-minute book onto
-    60-minute bars.
+    The NIFTY books execute on the NFO NIFTY future; SILVERMIC books read and
+    simulate the MCX SILVERMIC front-month future. Source, timeframe and exit
+    rule come from the code specification rather than the environment.
 
-    ``STRATEGY_<n>_*`` still tunes the operational knobs: ``ID``, ``NAME``,
-    ``LOTS``, ``ENABLED``, ``LIVE`` and the entry filters. Anything numbered above
-    the two strategies is ignored, because there is no third strategy to configure.
+    ``STRATEGY_<n>_*`` tunes operational knobs. PAPER-only books ignore any LIVE
+    setting, and their API mode cannot be switched to LIVE.
     """
     return [_default_strategy(spec) for spec in DEFAULT_STRATEGIES]
 
 
-# The two strategies, as specified. Order is the display order.
+# Strategies, as specified. Order is the display order.
 #
 # There is no stop-loss and no trailing stop. The signal is the only exit:
 #
@@ -557,6 +566,28 @@ DEFAULT_STRATEGIES: tuple[dict[str, Any], ...] = (
         # opposite signal. Operators can opt in with STRATEGY_2_MAX_HOLD.
         "max_hold": 0,
     },
+    {
+        "index": 3,
+        "id": "silvermic-15m",
+        "name": "SILVERMIC 15m",
+        "source": "silvermic",
+        "interval": "15minute",
+        "exit": "flat",
+        "filter_ma": 0,
+        "max_hold": 0,
+        "paper_only": True,
+    },
+    {
+        "index": 4,
+        "id": "silvermic-60m",
+        "name": "SILVERMIC 60m",
+        "source": "silvermic",
+        "interval": "60minute",
+        "exit": "flip",
+        "filter_ma": 100,
+        "max_hold": 0,
+        "paper_only": True,
+    },
 )
 
 
@@ -576,11 +607,11 @@ def _default_strategy(spec: dict[str, Any]) -> StrategyConfig:
     prefix = f"STRATEGY_{spec['index']}_"
     return StrategyConfig(
         index=spec["index"],
-        id=_env(prefix + "ID") or spec["id"],
+        id=spec["id"] if spec.get("paper_only") else (_env(prefix + "ID") or spec["id"]),
         source=spec["source"],
         interval=spec["interval"],
         exit=spec["exit"],
-        lots=_env_int(prefix + "LOTS", settings.default_lots),
+        lots=1 if spec.get("paper_only") else _env_int(prefix + "LOTS", settings.default_lots),
         enabled=_env_bool(prefix + "ENABLED", True),
         name=spec["name"],
         filter_adx=_env_float(prefix + "FILTER_ADX", 0.0),
@@ -590,7 +621,8 @@ def _default_strategy(spec: dict[str, Any]) -> StrategyConfig:
         filter_ma=_env_int(prefix + "FILTER_MA", spec.get("filter_ma", 0)),
         max_hold=_env_int(prefix + "MAX_HOLD", spec.get("max_hold", 0)),
         premarket=_env_bool(prefix + "PREMARKET", spec.get("premarket", False)),
-        live=_env_bool(prefix + "LIVE", False),
+        live=False if spec.get("paper_only") else _env_bool(prefix + "LIVE", False),
+        paper_only=bool(spec.get("paper_only", False)),
     )
 
 
@@ -606,7 +638,7 @@ def build_bar_source_for(cfg: StrategyConfig, *, gift_feed: Any = None) -> Any:
     rather than constructed here: it owns a process-global websocket, so every
     GIFT strategy must share the one instance.
     """
-    from bar_source import GiftBarSource, NiftyBarSource
+    from bar_source import GiftBarSource, NiftyBarSource, SilverMicroBarSource
 
     if cfg.source in {"gift", "gift_nifty", "nseix:gift nifty"}:
         # Pass the configured interval through: the feed builds it from the same
@@ -617,4 +649,6 @@ def build_bar_source_for(cfg: StrategyConfig, *, gift_feed: Any = None) -> Any:
         )
     if cfg.source in {"nifty", "nifty50", "nse:nifty 50"}:
         return NiftyBarSource(cfg.interval)
+    if cfg.source in {"silvermic", "silver-micro", "mcx:silvermic"}:
+        return SilverMicroBarSource(cfg.interval)
     raise ValueError(f"Unknown source {cfg.source!r} for strategy {cfg.id!r}")

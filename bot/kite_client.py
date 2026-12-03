@@ -13,6 +13,7 @@ import os
 import random
 import threading
 import time
+from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from typing import Any, Optional
@@ -70,6 +71,9 @@ ROLLOVER_DAYS_BEFORE_EXPIRY = 5
 
 MARKET_OPEN = (9, 15)
 MARKET_CLOSE = (15, 30)
+MCX_MARKET_OPEN = (9, 0)
+MCX_MARKET_CLOSE_SUMMER = (23, 30)
+MCX_MARKET_CLOSE_WINTER = (23, 55)
 
 # Dashboard reads that hit the Kite API. The UI polls every 1.5s, so these are
 # cached to keep a poll free of network I/O. Order paths pass max_age=0 where a
@@ -88,14 +92,49 @@ LATENCY_SAMPLE_COUNT = 20
 # ---------------------------------------------------------------------------
 # Market clock
 # ---------------------------------------------------------------------------
-def market_status(now: Optional[datetime] = None) -> dict[str, Any]:
-    """NSE F&O session: Mon-Fri 09:15-15:30 IST, minus exchange holidays.
+def market_status(
+    now: Optional[datetime] = None, *, exchange: str = "NFO"
+) -> dict[str, Any]:
+    """Exchange session status in IST.
 
-    The holiday list comes from :mod:`market_calendar`. When no calendar could be
-    loaded the session is reported as unverified rather than assumed open, so a
-    LIVE order is never placed on a date the bot cannot vouch for.
+    NSE uses its maintained holiday calendar and fails closed if it is
+    unavailable. MCX's commodity session changes close time with US daylight
+    saving; its holiday calendar is not part of this application, so the MCX
+    result is explicitly marked weekday-only. SilverMicro is PAPER-only until
+    that calendar and live execution are validated.
     """
     now = now or datetime.now(IST)
+    if exchange.upper() == "MCX":
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=IST)
+        open_time = now.replace(
+            hour=MCX_MARKET_OPEN[0], minute=MCX_MARKET_OPEN[1], second=0, microsecond=0
+        )
+        close_hm = mcx_session_close(now)
+        close_time = now.replace(
+            hour=close_hm.hour, minute=close_hm.minute, second=0, microsecond=0
+        )
+        if now.weekday() >= 5:
+            is_open, reason = False, "Weekend - MCX closed"
+        elif now < open_time:
+            is_open, reason = False, "Pre-market - MCX opens 09:00 IST"
+        elif now > close_time:
+            is_open, reason = False, (
+                f"Post-market - MCX closed at {close_hm.hour:02d}:{close_hm.minute:02d} IST"
+            )
+        else:
+            is_open, reason = True, "MCX session (weekday calendar only)"
+        return {
+            "is_open": is_open,
+            "now_ist": now.isoformat(timespec="seconds"),
+            "session_open": open_time.isoformat(timespec="seconds"),
+            "session_close": close_time.isoformat(timespec="seconds"),
+            "reason": reason,
+            "holiday": None,
+            "calendar_known": False,
+            "calendar_source": "weekday-only; MCX holiday calendar unavailable",
+        }
+
     open_time = now.replace(hour=MARKET_OPEN[0], minute=MARKET_OPEN[1], second=0, microsecond=0)
     close_time = now.replace(hour=MARKET_CLOSE[0], minute=MARKET_CLOSE[1], second=0, microsecond=0)
     is_weekday = now.weekday() < 5
@@ -129,8 +168,20 @@ def market_status(now: Optional[datetime] = None) -> dict[str, Any]:
     }
 
 
-def is_market_open(now: Optional[datetime] = None) -> bool:
-    return bool(market_status(now)["is_open"])
+def mcx_session_close(now: datetime) -> datetime_time:
+    """MCX commodity close in IST, which follows US daylight-saving time."""
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=IST)
+    ny_now = now.astimezone(ZoneInfo("America/New_York"))
+    return (
+        datetime_time(*MCX_MARKET_CLOSE_SUMMER)
+        if ny_now.dst() and ny_now.dst().total_seconds()
+        else datetime_time(*MCX_MARKET_CLOSE_WINTER)
+    )
+
+
+def is_market_open(now: Optional[datetime] = None, *, exchange: str = "NFO") -> bool:
+    return bool(market_status(now, exchange=exchange)["is_open"])
 
 
 # ---------------------------------------------------------------------------
@@ -369,7 +420,9 @@ class KiteClient:
         self._kite: Optional[Any] = None
         self._lock = threading.Lock()
         self._instruments: list[dict[str, Any]] = []
+        self._other_instruments: dict[str, list[dict[str, Any]]] = {}
         self._instruments_fetched_at = 0.0
+        self._other_instruments_fetched_at: dict[str, float] = {}
         self._last_prices: dict[str, float] = {}
         # When each symbol's cached price was last confirmed by the broker. The
         # stop check needs this: a price that is hours old must not be treated as
@@ -519,33 +572,87 @@ class KiteClient:
         return result
 
     # -- Instruments -----------------------------------------------------
-    def _load_instruments(self) -> list[dict[str, Any]]:
+    def _load_instruments(self, exchange: str = "NFO") -> list[dict[str, Any]]:
         if not self.sdk_ready:
             return []
+        exchange = exchange.upper()
         with self._lock:
-            stale = time.time() - self._instruments_fetched_at > settings.instrument_refresh_seconds
-            if self._instruments and not stale:
-                return self._instruments
+            cached = self._instruments if exchange == "NFO" else self._other_instruments.get(exchange, [])
+            fetched_at = (
+                self._instruments_fetched_at if exchange == "NFO"
+                else self._other_instruments_fetched_at.get(exchange, 0.0)
+            )
+            stale = time.time() - fetched_at > settings.instrument_refresh_seconds
+            if cached and not stale:
+                return cached
             try:
-                instruments = self.kite.instruments("NFO")
+                instruments = self.kite.instruments(exchange)
             except Exception as exc:
-                log.warning("Instrument dump failed: %s", exc)
-                return self._instruments
-            self._instruments = [i for i in instruments if i.get("name") == "NIFTY"]
-            self._instruments_fetched_at = time.time()
-            return self._instruments
+                log.warning("%s instrument dump failed: %s", exchange, exc)
+                return cached
+            if exchange == "NFO":
+                self._instruments = [i for i in instruments if i.get("name") == "NIFTY"]
+                cached = self._instruments
+            else:
+                # Only retain the MCX future this app currently uses.
+                cached = [
+                    i for i in instruments
+                    if i.get("name") == "SILVERMIC" and i.get("instrument_type") == "FUT"
+                ]
+                self._other_instruments[exchange] = cached
+            fetched_at = time.time()
+            if exchange == "NFO":
+                self._instruments_fetched_at = fetched_at
+            else:
+                self._other_instruments_fetched_at[exchange] = fetched_at
+            return cached
 
-    def resolve_instrument_token(self, symbol: str) -> Optional[int]:
-        for inst in self._load_instruments():
+    def resolve_instrument_token(self, symbol: str, exchange: Optional[str] = None) -> Optional[int]:
+        def instruments_for(exchange_name: str) -> list[dict[str, Any]]:
+            return (
+                self._load_instruments()
+                if exchange_name == "NFO"
+                else self._load_instruments(exchange_name)
+            )
+
+        instruments = (
+            instruments_for(exchange)
+            if exchange
+            else instruments_for("NFO") + instruments_for("MCX")
+        )
+        for inst in instruments:
             if inst.get("tradingsymbol") == symbol:
                 return int(inst["instrument_token"])
         return None
 
     def instrument_for_symbol(self, symbol: str) -> Optional[dict[str, Any]]:
+        if symbol.startswith("SILVERMIC"):
+            exchanges = ("MCX",)
+        elif symbol.startswith("NIFTY"):
+            exchanges = ("NFO",)
+        else:
+            exchanges = ("NFO", "MCX")
+
+        def instruments_for(exchange_name: str) -> list[dict[str, Any]]:
+            return (
+                self._load_instruments()
+                if exchange_name == "NFO"
+                else self._load_instruments(exchange_name)
+            )
+
         return next(
-            (inst for inst in self._load_instruments() if inst.get("tradingsymbol") == symbol),
+            (
+                inst
+                for exchange in exchanges
+                for inst in instruments_for(exchange)
+                if inst.get("tradingsymbol") == symbol
+            ),
             None,
         )
+
+    def instrument_exchange(self, symbol: str) -> str:
+        instrument = self.instrument_for_symbol(symbol)
+        return str((instrument or {}).get("exchange") or "NFO").upper()
 
     def nifty_future_instruments(self) -> list[dict[str, Any]]:
         """Return all NIFTY futures in Kite's NFO instrument dump."""
@@ -553,6 +660,41 @@ class KiteClient:
             inst for inst in self._load_instruments()
             if inst.get("instrument_type") == "FUT"
         ]
+
+    def silvermic_future_contracts(self, now: Optional[datetime] = None) -> list[dict[str, Any]]:
+        now = now or datetime.now(IST)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=IST)
+        contracts: list[dict[str, Any]] = []
+        for inst in self._load_instruments("MCX"):
+            raw_expiry = inst.get("expiry")
+            try:
+                expiry = (
+                    raw_expiry.date() if isinstance(raw_expiry, datetime)
+                    else raw_expiry if isinstance(raw_expiry, date)
+                    else date.fromisoformat(str(raw_expiry)[:10])
+                )
+            except (TypeError, ValueError):
+                continue
+            close_at = now.replace(
+                hour=mcx_session_close(now).hour,
+                minute=mcx_session_close(now).minute,
+                second=0,
+                microsecond=0,
+            )
+            if expiry < now.date() or (expiry == now.date() and now > close_at):
+                continue
+            contracts.append({**inst, "_expiry_date": expiry})
+        return sorted(contracts, key=lambda inst: inst["_expiry_date"])
+
+    def silvermic_front_month_contract(self, now: Optional[datetime] = None) -> Optional[dict[str, Any]]:
+        """Return the nearest unexpired SILVERMIC future from Kite's MCX dump."""
+        contracts = self.silvermic_future_contracts(now)
+        return contracts[0] if contracts else None
+
+    def silvermic_front_month_symbol(self, now: Optional[datetime] = None) -> str:
+        contract = self.silvermic_front_month_contract(now)
+        return str(contract.get("tradingsymbol") or "") if contract else ""
 
     def nifty_future_contracts(self, now: Optional[datetime] = None) -> list[dict[str, Any]]:
         """Return unexpired NIFTY futures in expiry order from Kite's instrument dump."""
@@ -642,7 +784,9 @@ class KiteClient:
                 cached = self._quote_cache.get(symbol)
             if cached is not None and (time.time() - cached[0]) < max_age:
                 return cached[1]
-        key = f"NFO:{symbol}"
+        instrument = self.instrument_for_symbol(symbol)
+        exchange = str((instrument or {}).get("exchange") or "NFO").upper()
+        key = f"{exchange}:{symbol}"
         data: dict[str, Any] = {}
         for attempt in range(3):
             try:
@@ -867,6 +1011,7 @@ class KiteClient:
         product: str = "NRML",
         tag: str = "niftybot",
         mode: Optional[str] = None,
+        exchange: Optional[str] = None,
     ) -> dict[str, Any]:
         """Place a real order (LIVE) or return a mocked acknowledgement (PAPER).
 
@@ -892,9 +1037,12 @@ class KiteClient:
                 "message": "Simulated order (paper mode)",
             }
         try:
+            resolved_exchange = (
+                exchange or ("MCX" if symbol.startswith("SILVERMIC") else "NFO")
+            ).upper()
             order_id = self.kite.place_order(
                 variety=self.kite.VARIETY_REGULAR,
-                exchange=self.kite.EXCHANGE_NFO,
+                exchange=getattr(self.kite, f"EXCHANGE_{resolved_exchange}"),
                 tradingsymbol=symbol,
                 transaction_type=getattr(self.kite, f"TRANSACTION_TYPE_{transaction_type.upper()}"),
                 quantity=int(quantity),
@@ -1278,6 +1426,7 @@ __all__ = [
     "reset_client",
     "is_market_open",
     "market_status",
+    "mcx_session_close",
     "future_symbol",
     "nearest_monthly_expiry",
     "contract_expiry",

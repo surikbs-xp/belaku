@@ -13,21 +13,21 @@ title: Dashboard
 
 The trading view. Top to bottom:
 
-- **Market strip** — the signal source's price with a sparkline, the execution
-  future with its lots, product, **expiry** and the contract it **rolls to**, and
-  the future's own ticks with the basis against the signal source. Global rather
-  than per-book: both books trade the same future and read the same two series,
-  so repeating them per band would be four copies of two numbers.
+- **Market strip** — the NIFTY signal source's price with a sparkline, the NIFTY
+  execution future with its lots, product, **expiry** and the contract it
+  **rolls to**, and its basis against the signal source. SILVERMIC's resolved
+  execution contract is shown in each Silver book band; its signal and execution
+  use the same MCX contract.
 - **One band per strategy** — side by side from 760px. Each band is a complete
-  view of that book, because two books are two independent strategies and a
+  view of that book, because the four books are independent strategies and a
   shared panel would have to be read twice without ever saying which figure
   belonged to which:
 
   | Section | What it shows |
   |---|---|
-  | **Head** | Name, signal-series tag (`GIFT` / `NIFTY`, shown only when the name does not already say it), interval, exit rule, and a running/paused/error pill, with the book's **LIVE/PAPER** toggle, **Pause/Resume**, **Square off** and manual **Buy**/**Sell** controls |
-  | **Signal** | The verdict as a filled chip — green for a long book, red for a short one — with the band's left rail and border carrying the same direction so two bands compare by colour before either is read |
-  | **Indicators & rule checks** | One row per indicator. Each states its level, its own direction, the distance price must travel to flip it, and whether it agrees with the verdict. A gap under a quarter of the bar's own range turns amber. The close the verdict used sits above the rows, **named with the series it came from** (`GIFT` / `NIFTY`) and followed by the execution future's own price and the basis between them. The levels are the *signal series*, which is an index and cannot be traded; the book holds the future, and the two differ by the basis — a few hundred points on a normal day. Without that label the index levels read as the position's own levels and never match the price Zerodha quotes for the contract |
+  | **Head** | Name, signal-series tag (`GIFT` / `NIFTY` / `SILVERMIC`), interval, exit rule, resolved Silver execution contract, and a running/paused/error pill, with the book's **LIVE/PAPER** toggle, **Pause/Resume**, **Square off** and manual **Buy**/**Sell** controls |
+  | **Signal** | The verdict as a filled chip — green for a long book, red for a short one — with the band's left rail and border carrying the same direction so bands compare by colour before either is read |
+  | **Indicators & rule checks** | One row per indicator. Each states its level, its own direction, the distance price must travel to flip it, and whether it agrees with the verdict. A gap under a quarter of the bar's own range turns amber. The close the verdict used sits above the rows and is named by its series. NIFTY index signals also show the NIFTY future price and basis; SILVERMIC signal and execution use the same contract. |
   | **Account** | That book's own equity, net P&L, trade count, win rate and profit factor |
   | **Position** | What that book currently holds, or `Flat` |
   | **Exit** | Which signal event closes the book — `NO_SIGNAL` for the 15-minute book, `flip` for the 60-minute one. There is no stop-loss and no trailing stop, so there is no level to show or edit |
@@ -59,10 +59,10 @@ There is no session loss cap panel, because there is no session loss cap — see
 Searchable, mode-filtered order book plus the engine signal trail — placed,
 held, deferred, and **why**. CSV export.
 
-Both strategies execute on the NIFTY future, so there is one ledger and no venue
-selector. A **book** filter scopes the tab to one strategy, and the signal trail
-follows the same filter, so a book that traded always shows the decisions behind
-those fills.
+All books share the same ledger and order view; each row retains its exchange and
+contract symbol. There is no separate venue selector. A **book** filter scopes
+the tab to one strategy, and the signal trail follows the same filter, so a book
+that traded always shows the decisions behind those fills.
 
 **Unresolved orders** get their own amber strip above the order book. They block
 new entries — an order whose outcome is unknown could still fill, so stacking a
@@ -116,7 +116,7 @@ runs in UTC, so the formatter converts rather than trusting the system clock.
 |---|---|
 | 1.5 s | `/api/status`, `/api/portfolio` |
 | 3 s | `/api/logs` — **only while the Logs tab is open** |
-| 5 s | positions, orders, trades, signals — both books |
+| 5 s | positions, orders, trades, signals — all books |
 | 20 s | Kite token health, LIVE readiness |
 | 60 s | calendar rollup, holidays |
 

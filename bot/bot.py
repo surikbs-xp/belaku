@@ -1475,7 +1475,7 @@ def api_positions(
     status: str = Query("all", pattern="^(all|open|closed)$"),
     limit: int = Query(200, ge=1, le=2000),
 ) -> dict[str, Any]:
-    """Open and/or closed Nifty futures positions, newest first."""
+    """Open and/or closed futures positions across supported exchanges."""
     mode = get_execution_mode()
     if status == "open":
         rows = db.get_open_positions(mode=mode)
@@ -1745,6 +1745,11 @@ def api_book_mode(request: BookModeRequest) -> dict[str, Any]:
     target = request.mode.strip().upper()
     if target not in (PAPER, LIVE):
         raise HTTPException(status_code=400, detail=f"mode must be one of {[PAPER, LIVE]}")
+    if run.paper_only and target == LIVE:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{run.id} is PAPER-only; MCX live execution is not enabled.",
+        )
     previous = run.mode()
     if target == previous:
         return {"ok": True, "strategy_id": run.id, "previous": previous, "mode": target}

@@ -5527,8 +5527,8 @@ def test_the_dashboard_page_uses_a_hashed_asset_version() -> None:
     assert "no-store" in bot_py
 
 
-def test_the_two_strategies_are_the_built_in_default(monkeypatch) -> None:
-    """The bot implements exactly two strategies, and they need no configuration.
+def test_the_four_strategies_are_the_built_in_default(monkeypatch) -> None:
+    """The configured NIFTY and SILVERMIC books need no custom declarations.
 
     The source, timeframe, exit rule and stop parameters are the specification.
     Leaving them to the environment meant a .env that omitted STOP_LOSS gave that
@@ -5543,9 +5543,11 @@ def test_the_two_strategies_are_the_built_in_default(monkeypatch) -> None:
 
     configs = config.strategy_configs()
 
-    assert [c.id for c in configs] == ["gift-15m", "nifty-60m"]
+    assert [c.id for c in configs] == [
+        "gift-15m", "nifty-60m", "silvermic-15m", "silvermic-60m",
+    ]
 
-    gift, nifty = configs
+    gift, nifty = configs[:2]
     # GIFT NIFTY 15m: flat exit, 50-pt stop, 5-pt trail widening to 30 at +50.
     assert gift.source == "gift"
     assert gift.interval == "15minute"
@@ -5564,6 +5566,15 @@ def test_the_two_strategies_are_the_built_in_default(monkeypatch) -> None:
     # Filters are off unless asked for.
     assert gift.filter_adx == 0.0
     assert gift.filter_ma == 0
+    silver_15m, silver_60m = configs[2:]
+    assert (silver_15m.source, silver_15m.interval, silver_15m.exit) == (
+        "silvermic", "15minute", "flat"
+    )
+    assert (silver_60m.source, silver_60m.interval, silver_60m.exit) == (
+        "silvermic", "60minute", "flip"
+    )
+    assert silver_60m.filter_ma == 100
+    assert all(c.lots == 1 and c.paper_only and not c.live for c in configs[2:])
 
 
 def test_the_specification_survives_a_stale_environment(monkeypatch) -> None:
@@ -5588,7 +5599,9 @@ def test_the_specification_survives_a_stale_environment(monkeypatch) -> None:
 
     configs = config.strategy_configs()
 
-    assert [c.id for c in configs] == ["gift-15m", "nifty-60m"]
+    assert [c.id for c in configs] == [
+        "gift-15m", "nifty-60m", "silvermic-15m", "silvermic-60m",
+    ]
     gift = configs[0]
     assert gift.interval == "15minute", "the 15-minute book must stay on 15 minutes"
     assert gift.exit == "flat"
@@ -5654,7 +5667,9 @@ def test_a_second_strategy_is_purely_configuration(monkeypatch) -> None:
 
     configs = config.strategy_configs()
 
-    assert [c.id for c in configs] == ["gift-15m", "nifty-adx"]
+    assert [c.id for c in configs] == [
+        "gift-15m", "nifty-adx", "silvermic-15m", "silvermic-60m",
+    ]
     second = configs[1]
     assert second.source == "nifty"
     assert second.lots == 2
@@ -5663,12 +5678,12 @@ def test_a_second_strategy_is_purely_configuration(monkeypatch) -> None:
     assert second.strategy_params()["exit"] == "flip"
 
 
-def test_a_third_strategy_cannot_be_configured(monkeypatch) -> None:
-    """There are exactly two strategies, so a third declaration is ignored.
+def test_stale_third_strategy_environment_cannot_reconfigure_silver(monkeypatch) -> None:
+    """The newly assigned third book stays SILVERMIC despite stale environment.
 
-    The bot implements two. A leftover STRATEGY_3_* in a deployment's environment
-    must not conjure a third book - that is how a phantom GIFT band appeared
-    between the two real ones.
+    STRATEGY_3_* used to be ignored; it now addresses the first Silver book.
+    Identity, size, mode, interval, and source remain fixed for that PAPER-only
+    book so old deployment variables cannot redirect or arm it.
     """
     import config
 
@@ -5681,12 +5696,18 @@ def test_a_third_strategy_cannot_be_configured(monkeypatch) -> None:
 
     configs = config.strategy_configs()
 
-    assert [c.id for c in configs] == ["gift-15m", "nifty-60m"]
-    assert "phantom" not in [c.id for c in configs]
+    assert [c.id for c in configs] == [
+        "gift-15m", "nifty-60m", "silvermic-15m", "silvermic-60m",
+    ]
+    silver = configs[2]
+    assert (silver.id, silver.source, silver.interval, silver.lots) == (
+        "silvermic-15m", "silvermic", "15minute", 1
+    )
+    assert silver.paper_only and silver.live is False
 
 
-def test_a_stray_key_renames_a_book_but_never_adds_one(monkeypatch) -> None:
-    """There are always exactly two books, whatever the environment says.
+def test_a_stray_key_renames_nifty_but_does_not_add_a_book(monkeypatch) -> None:
+    """NIFTY ids remain configurable; the built-in Silver ids remain fixed.
 
     ``ID`` is a legitimate per-deployment knob, so a stray ``STRATEGY_2_ID``
     renames the second book rather than being ignored. What it must never do is
@@ -5702,9 +5723,10 @@ def test_a_stray_key_renames_a_book_but_never_adds_one(monkeypatch) -> None:
 
     configs = config.strategy_configs()
 
-    assert len(configs) == 2
+    assert len(configs) == 4
     assert configs[0].id == "gift-15m"
     assert configs[1].id == "typo"
+    assert configs[2].id == "silvermic-15m"
     # The identity is still the specification, not the environment.
     assert configs[1].interval == "60minute"
     assert not hasattr(configs[1], "stop_rules")
@@ -5720,6 +5742,8 @@ def test_a_disabled_strategy_is_not_started(monkeypatch) -> None:
     monkeypatch.setenv("STRATEGY_1_ID", "gift-15m")
     monkeypatch.setenv("STRATEGY_2_SOURCE", "nifty")
     monkeypatch.setenv("STRATEGY_2_ENABLED", "0")
+    monkeypatch.setenv("STRATEGY_3_ENABLED", "0")
+    monkeypatch.setenv("STRATEGY_4_ENABLED", "0")
 
     assert [c.id for c in config.enabled_strategies()] == ["gift-15m"]
 
@@ -8225,18 +8249,20 @@ def test_one_feed_builds_two_timeframes_from_the_same_ticks() -> None:
 
 
 def test_the_tiles_are_grouped_by_instrument() -> None:
-    """One column, ordered by timeframe inside it.
+    """Each contract family has its own column, ordered by timeframe.
 
-    Both strategies execute on the NIFTY future, so there is one instrument
-    column; the row order inside it carries the like-for-like comparison between
-    the 15m and 60m books.
+    The NIFTY and SILVERMIC books net against different contracts, so they must
+    not share a group; each pair keeps its 15m/60m comparison together.
     """
     from pathlib import Path
 
     root = Path(__file__).resolve().parent.parent / "bot" / "web"
     js = (root / "app.js").read_text(encoding="utf-8")
 
-    assert "key: 'nifty', title: 'NIFTY 50'" in js
+    assert "key: 'nifty', title: 'NIFTY futures'" in js
+    assert "key: 'silvermic', title: 'SILVERMIC'" in js
+    assert "startsWith('silvermic-') ? 'silvermic' : 'nifty'" in js
+    assert "run.execution_symbol" in js
     assert "key: 'gift', title: 'GIFT Nifty'" not in js
     assert ".sort((a, b) => (a.seconds || 0) - (b.seconds || 0))" in js
 
@@ -9002,8 +9028,8 @@ def test_the_signal_id_names_the_book_and_its_own_bar() -> None:
     import engine
 
     source = inspect.getsource(engine.StrategyEngine.execute)
-    assert 'f"NIFTY-{action}-{book}-' in source, (
-        "the signal id does not name the book"
+    assert 'f"{exchange}-{action}-{book}-' in source, (
+        "the signal id does not name the exchange and book"
     )
     assert "run.state.last_bar_at" in source, (
         "the signal id is not built from the book's own bar"
@@ -9901,10 +9927,13 @@ def test_the_lot_budget_can_fund_every_enabled_book() -> None:
     import config
 
     enabled = [cfg for cfg in config.strategy_configs() if cfg.enabled]
-    needed = sum(max(1, int(cfg.lots or 1)) for cfg in enabled)
-    assert config.settings.max_open_lots >= needed, (
-        f"MAX_OPEN_LOTS={config.settings.max_open_lots} cannot fund {len(enabled)} "
-        f"book(s) needing {needed} lot(s); the books will refuse each other's entries"
+    needed: dict[str, int] = {}
+    for cfg in enabled:
+        group = "MCX:SILVERMIC" if cfg.source == "silvermic" else "NFO:NIFTY"
+        needed[group] = needed.get(group, 0) + max(1, int(cfg.lots or 1))
+    assert all(config.settings.max_open_lots >= lots for lots in needed.values()), (
+        f"MAX_OPEN_LOTS={config.settings.max_open_lots} cannot fund contract budgets: "
+        f"{needed}"
     )
 
 
@@ -10026,7 +10055,9 @@ def test_the_two_configured_strategies_are_gift_15m_and_nifty_60m(monkeypatch) -
 
     configs = {c.id: c for c in config.strategy_configs()}
 
-    assert set(configs) == {"gift-15m", "nifty-60m"}
+    assert set(configs) == {
+        "gift-15m", "nifty-60m", "silvermic-15m", "silvermic-60m",
+    }
     assert configs["gift-15m"].source == "gift"
     assert configs["gift-15m"].interval == "15minute"
     assert configs["nifty-60m"].source == "nifty"
@@ -11164,6 +11195,180 @@ def test_distinct_strategy_ids_are_not_reported(monkeypatch) -> None:
     assert not any("Duplicate" in w for w in config.validate())
 
 
+def test_silvermic_front_month_and_quotes_use_kites_mcx_dump() -> None:
+    from datetime import datetime
+
+    import kite_client
+
+    expiry_now = datetime(2026, 12, 3, 10, 0, tzinfo=kite_client.IST)
+    instruments = [
+        {
+            "exchange": "MCX", "name": "SILVERMIC", "instrument_type": "FUT",
+            "tradingsymbol": "SILVERMIC26DECFUT", "instrument_token": 123,
+            "expiry": datetime(2026, 12, 29).date(), "lot_size": 1, "tick_size": 1.0,
+        },
+        {
+            "exchange": "MCX", "name": "SILVERMIC", "instrument_type": "FUT",
+            "tradingsymbol": "SILVERMIC27JANFUT", "instrument_token": 124,
+            "expiry": datetime(2027, 1, 28).date(), "lot_size": 1, "tick_size": 1.0,
+        },
+        {
+            "exchange": "MCX", "name": "SILVER", "instrument_type": "FUT",
+            "tradingsymbol": "SILVER26DECFUT", "instrument_token": 125,
+            "expiry": datetime(2026, 12, 29).date(), "lot_size": 30, "tick_size": 1.0,
+        },
+    ]
+
+    class FakeKite:
+        def instruments(self, exchange):
+            assert exchange == "MCX"
+            return instruments
+
+        def quote(self, keys):
+            assert keys == ["MCX:SILVERMIC26DECFUT"]
+            return {
+                keys[0]: {
+                    "last_price": 160_000.0,
+                    "last_trade_time": expiry_now,
+                    "ohlc": {},
+                }
+            }
+
+    client = kite_client.KiteClient()
+    client._kite = FakeKite()
+
+    assert client.silvermic_front_month_symbol(expiry_now) == "SILVERMIC26DECFUT"
+    assert client.resolve_instrument_token("SILVERMIC26DECFUT") == 123
+    assert client.instrument_for_symbol("SILVERMIC26DECFUT")["lot_size"] == 1
+    assert client.get_quote("SILVERMIC26DECFUT", max_age=0)["last_price"] == 160_000.0
+
+
+def test_silvermic_60m_history_is_aggregated_from_mcx_15m_bars(monkeypatch) -> None:
+    from datetime import datetime
+
+    import bar_source
+    import kite_client
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = datetime(2026, 12, 3, 14, 2)
+            return current.replace(tzinfo=tz) if tz else current
+
+    monkeypatch.setattr(bar_source, "datetime", Clock)
+    rows = []
+    for index in range(8):
+        opened = datetime(2026, 12, 3, 9, 0) + timedelta(minutes=15 * index)
+        rows.append({
+            "date": opened,
+            "open": 100 + index,
+            "high": 110 + index,
+            "low": 90 + index,
+            "close": 105 + index,
+        })
+
+    class FakeClient:
+        def silvermic_front_month_contract(self, now):
+            return {"instrument_token": 7001, "tradingsymbol": "SILVERMIC26DECFUT"}
+
+        def historical_data(self, **kwargs):
+            assert kwargs["instrument_token"] == 7001
+            assert kwargs["interval"] == "15minute"
+            return rows
+
+    source = bar_source.SilverMicroBarSource("60minute", client=FakeClient())
+    assert source.refresh_history(force=True) == 2
+    candles = source.candles()
+    assert [c["time"] for c in candles] == [
+        "2026-12-03 09:00:00", "2026-12-03 10:00:00",
+    ]
+    assert candles[0] == {
+        "time": "2026-12-03 09:00:00",
+        "open": 100.0,
+        "high": 113.0,
+        "low": 90.0,
+        "close": 108.0,
+    }
+
+
+def test_mcx_session_uses_dst_close_and_reports_missing_holiday_calendar() -> None:
+    from datetime import datetime
+
+    from kite_client import IST, market_status
+
+    winter_late = datetime(2026, 12, 3, 23, 40, tzinfo=IST)
+    summer_late = datetime(2026, 7, 3, 23, 40, tzinfo=IST)
+    winter = market_status(winter_late, exchange="MCX")
+    summer = market_status(summer_late, exchange="MCX")
+
+    assert winter["is_open"] is True
+    assert winter["calendar_known"] is False
+    assert "weekday-only" in winter["calendar_source"]
+    assert summer["is_open"] is False
+
+
+def test_silvermic_book_cannot_be_switched_to_live(monkeypatch) -> None:
+    from bar_source import SilverMicroBarSource
+    from strategy_run import StrategyRun
+
+    run = StrategyRun(
+        "silvermic-15m", SilverMicroBarSource("15minute"), paper_only=True
+    )
+    monkeypatch.setattr(run, "stored_mode", lambda: "LIVE")
+
+    assert run.mode() == PAPER
+    with pytest.raises(ValueError, match="PAPER-only"):
+        run.set_mode("LIVE")
+
+
+def test_order_manager_rejects_live_silver_signals_before_order_routing(
+    monkeypatch, tmp_path
+) -> None:
+    use_test_database(monkeypatch, tmp_path)
+
+    class FakeClient:
+        mode = LIVE
+
+        def silvermic_front_month_symbol(self, now=None):
+            return "SILVERMIC26DECFUT"
+
+    manager = OrderManager(FakeClient())
+    result = manager.process_signal(
+        {"action": "BUY"},
+        source="TEST",
+        strategy_id="silvermic-15m",
+        mode=LIVE,
+    )
+
+    assert result.ok is False
+    assert "PAPER-only" in result.reason
+    assert db.get_open_positions(mode=LIVE, strategy_id="silvermic-15m") == []
+
+
+def test_silvermic_paper_sizing_uses_kite_contract_metadata() -> None:
+    class FakeClient:
+        def instrument_for_symbol(self, symbol):
+            assert symbol == "SILVERMIC26DECFUT"
+            return {"instrument_type": "FUT", "lot_size": 1}
+
+        def silvermic_front_month_symbol(self, now=None):
+            return "SILVERMIC26DECFUT"
+
+    manager = OrderManager(FakeClient())
+    assert manager._lot_size(
+        "SILVERMIC26DECFUT", PAPER, strategy_id="silvermic-15m"
+    ) == 1
+
+
+def test_silvermic_paper_charges_use_mcx_levies() -> None:
+    from order_manager import charge_breakdown
+
+    charges = charge_breakdown(100_000, 100_000, exchange="MCX")
+    assert charges["stt"] == 10.0
+    assert charges["exchange"] == 4.2
+    assert charges["stamp_duty"] == 2.0
+
+
 # ---------------------------------------------------------------------------
 # The two strategies, exactly as specified
 #
@@ -11173,21 +11378,23 @@ def test_distinct_strategy_ids_are_not_reported(monkeypatch) -> None:
 # the first profitable tick and replaced its 200-point stop with a 100-point one.
 # ---------------------------------------------------------------------------
 
-def test_the_two_books_use_their_own_exit_rule() -> None:
-    """GIFT 15m exits on NO_SIGNAL; NIFTY 60m holds through it."""
+def test_each_market_book_uses_its_configured_exit_rule() -> None:
+    """15m books exit flat; 60m books hold through NO_SIGNAL."""
     import config
 
-    gift, nifty = config.strategy_configs()
+    gift, nifty, silver_15m, silver_60m = config.strategy_configs()
 
     assert gift.exit == "flat", "the 15-minute book exits on a confirmed NO_SIGNAL"
     assert nifty.exit == "flip", "the 60-minute book holds through NO_SIGNAL"
+    assert silver_15m.exit == "flat"
+    assert silver_60m.exit == "flip"
 
 
 def test_both_books_execute_on_the_nifty_future() -> None:
     """Neither book trades its signal series - both order the future."""
     import config
 
-    for cfg in config.strategy_configs():
+    for cfg in config.strategy_configs()[:2]:
         source = config.build_bar_source_for(cfg)
         # The signal series is an index; the execution instrument is the future.
         assert cfg.source in {"gift", "nifty"}

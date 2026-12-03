@@ -39,11 +39,11 @@ const ENDPOINTS = {
   pending:   '/api/orders/pending',
 };
 
-/** The one book the dashboard reads. Both strategies execute on the NIFTY
-    future, so there is a single ledger and no venue switch. */
+/** The dashboard reads the shared futures ledger; strategy bands are grouped by
+    the contract family each book trades. */
 const VENUES = {
   futures: {
-    label: 'Nifty future',
+    label: 'Futures',
     orders: 'orders',
     trades: 'trades',
     signals: 'signals',
@@ -2090,7 +2090,7 @@ async function toggleBookMode(event) {
   if (target === 'LIVE') {
     const ok = await confirmDialog({
       title: 'Arm LIVE trading?',
-      body: `Switch ${strategyId} to LIVE. From the next signal this book places real orders on the NIFTY future.`,
+      body: `Switch ${strategyId} to LIVE. From the next signal this book places real orders on its configured futures instrument.`,
       strategyId,
       action: 'PAPER → LIVE',
       mode: 'LIVE',
@@ -2314,7 +2314,8 @@ function renderGroupSummary(books, perf, accounts) {
     <div class="book-group-summary">
       <span class="book-group-summary-item">
         <span class="book-group-summary-label">Venue</span>
-        <span class="book-group-summary-value">NIFTY futures</span>
+        <span class="book-group-summary-value">${books[0].id.startsWith('silvermic-')
+          ? 'SILVERMIC futures' : 'NIFTY futures'}</span>
       </span>
       <span class="book-group-summary-item">
         <span class="book-group-summary-label">Mode</span>
@@ -2350,19 +2351,17 @@ function renderStrategies(payload) {
     return;
   }
 
-  // Both strategies execute on the NIFTY future, so there is one column. The
-  // signal series differs (GIFT 15m vs NIFTY 60m) and each tile names its own,
-  // but the venue the operator is exposed to is the same for both.
-  //
-  // Within the column the books are ordered by timeframe, so 15m and 60m sit one
-  // above the other.
+  // Books that net against the same broker contract share a group. Keep each
+  // group's timeframe order stable so the paired books are easy to compare.
   const columns = [
-    { key: 'nifty', title: 'NIFTY 50', note: 'NSE · traded via the future' },
+    { key: 'nifty', title: 'NIFTY futures', note: 'NSE · NFO execution' },
+    { key: 'silvermic', title: 'SILVERMIC', note: 'MCX · PAPER only' },
   ];
 
   const buckets = new Map(columns.map((c) => [c.key, []]));
   for (const run of runs) {
-    buckets.get('nifty').push(run);
+    const key = String(run.id || '').startsWith('silvermic-') ? 'silvermic' : 'nifty';
+    buckets.get(key).push(run);
   }
 
   host.innerHTML = columns.map((column) => {
@@ -2420,12 +2419,14 @@ function renderBookBand(run, perf, accounts, columnKey) {
   const stateText = paused ? 'paused' : err ? 'error' : !ready ? 'warming up' : 'running';
   const stateVariant = paused ? 'paper' : err ? 'bad' : ready ? 'live' : 'idle';
 
-  // The *signal* series, which is not the venue the book is exposed to. A
-  // GIFT-sourced book that trades the Nifty future reads GIFT and holds NIFTY,
-  // and the tile has to say both or the reader cannot tell which is which.
+  // The signal series can differ from the execution contract. A GIFT-sourced
+  // book reads GIFT and holds NIFTY, so the tile names both instruments.
+  const isSilverBook = String(run.id || '').startsWith('silvermic-');
+  const executionSymbol = isSilverBook ? String(run.execution_symbol || '') : '';
   const venue = (src.symbol || run.symbol || '')
     .replace(/^NSEIX:/i, '').replace(/^NSE:/i, '');
-  const signalVenue = /gift/i.test(venue) ? 'GIFT' : /nifty/i.test(venue) ? 'NIFTY' : '';
+  const signalVenue = isSilverBook ? 'SILVERMIC'
+    : /gift/i.test(venue) ? 'GIFT' : /nifty/i.test(venue) ? 'NIFTY' : '';
   // Shown only when the signal series differs from the column it sits in, so a
   // NIFTY-sourced book in the NIFTY column does not repeat itself. Compared
   // case-insensitively: the column key is lowercase and the label is not, and a
@@ -2436,17 +2437,14 @@ function renderBookBand(run, perf, accounts, columnKey) {
 
   const g = flipGaps(num(run.last_close), values);
 
-  // The levels below are the *signal series*, which is an index and cannot be
-  // traded. The book is exposed to the NIFTY future, and the two differ by the
-  // basis - a few hundred points on a normal day. Showing the index levels with
-  // no label read as "these are my levels" and they never matched the price on
-  // Zerodha, which quotes the future. So the series is named, and the basis to
-  // the future is stated beside it: that gap is what the trade has to overcome
-  // before it is profitable, and it is the number that explains the mismatch.
+  // NIFTY books signal on an index and execute on its future, so show the
+  // future/index basis. SILVERMIC signals and executes on the same contract.
   const exec = (state.status && state.status.feed && state.status.feed.exec) || null;
   const execPrice = exec ? num(exec.price) : null;
-  const basis = execPrice !== null && g.close !== null ? execPrice - g.close : null;
+  const basis = !isSilverBook && execPrice !== null && g.close !== null
+    ? execPrice - g.close : null;
   const seriesLabel = signalVenue || 'signal';
+  const executionLabel = isSilverBook ? 'SILVERMIC future' : 'NIFTY future';
   const basisNote = basis === null
     ? ''
     : ` · future ${level(execPrice)} (${basis >= 0 ? '+' : ''}${level(basis, 1)})`;
@@ -2510,11 +2508,9 @@ function renderBookBand(run, perf, accounts, columnKey) {
   // ("close=… psar=… ST bullish confirm BUY 2/2 SELL 0/2") which is useful in a
   // tooltip and unreadable as the last line of a tile.
   //
-  // The level named here is the *signal series* level, not a price the position
-  // can be closed at. The book holds the future, so the exit happens when the
-  // future's own price crosses the equivalent level - the index level plus the
-  // basis. Saying "exits at <index level>" beside a future position was the
-  // claim that made the tile look wrong against Zerodha.
+  // For NIFTY, translate signal levels by the future/index basis. Silver uses
+  // one contract for signal and execution, so its signal level is directly
+  // comparable to the traded price.
   const singleLevels = [g.st, g.psar].filter((v) => v !== null);
   const singleFlip = singleLevels.length === 0
     ? null
@@ -2525,7 +2521,7 @@ function renderBookBand(run, perf, accounts, columnKey) {
   const flipText = singleFlip === null
     ? ''
     : `${seriesLabel} ${level(singleFlip)}`
-      + (flipOnFuture === null ? '' : ` (future ≈ ${level(flipOnFuture)})`);
+      + (flipOnFuture === null ? '' : ` (${executionLabel} ≈ ${level(flipOnFuture)})`);
   const singleFooter = singleFlip === null
     ? 'No level to act on yet - the indicators have not produced a value.'
     : open === 0
@@ -2553,6 +2549,7 @@ function renderBookBand(run, perf, accounts, columnKey) {
         <div class="book-band-headline">
           <span class="book-band-title">${escapeHtml(run.name || run.id)}</span>
           ${venueTag ? `<span class="book-band-venue">${escapeHtml(venueTag)}</span>` : ''}
+          ${executionSymbol ? `<span class="book-band-venue">${escapeHtml(executionSymbol)}</span>` : ''}
           <span class="book-band-rule-tag" title="${escapeHtml(
             `SuperTrend ${values.supertrend_config?.length ?? 14}×${values.supertrend_config?.multiplier ?? 3} + PSAR · ${run.exit || 'flip'} exit`)}"
           >ST+PSAR · ${escapeHtml(run.exit || 'flip')}</span>
@@ -2578,7 +2575,10 @@ function renderBookBand(run, perf, accounts, columnKey) {
             type="button"
             data-book-mode="${escapeHtml(run.id)}"
             data-book-mode-current="${escapeHtml(bookMode)}"
-            title="${escapeHtml(bookMode === 'LIVE'
+            ${run.paper_only ? 'disabled' : ''}
+            title="${escapeHtml(run.paper_only
+              ? 'PAPER-only. MCX live execution is not enabled.'
+              : bookMode === 'LIVE'
               ? `Switch ${run.name || run.id} to PAPER. Requires its live position to be flat.`
               : `Switch ${run.name || run.id} to LIVE. Real orders will be placed.`)}"
           >${escapeHtml(bookMode)}</button>
@@ -2625,8 +2625,10 @@ function renderBookBand(run, perf, accounts, columnKey) {
         <span class="book-band-close-inline" title="${escapeHtml(
           `${seriesLabel} close ${g.close === null ? '—' : level(g.close)}`
           + ` · bar range ${g.range ? level(g.range, 1) : '—'}`
-          + (basis === null ? '' : ` · NIFTY future ${level(execPrice)} (basis ${basis >= 0 ? '+' : ''}${level(basis, 1)})`)
-          + '. The levels below are the signal series, not the future you trade.')}">
+          + (basis === null ? '' : ` · ${executionLabel} ${level(execPrice)} (basis ${basis >= 0 ? '+' : ''}${level(basis, 1)})`)
+          + (isSilverBook
+            ? '. Signal and execution use the same SILVERMIC contract.'
+            : '. The levels below are the signal series, not the future you trade.'))}">
           <span class="book-band-close-series">${escapeHtml(seriesLabel)}</span>
           ${g.close === null ? '—' : level(g.close)}${basisNote
             ? `<span class="book-band-close-basis">${escapeHtml(basisNote)}</span>` : ''}
@@ -2639,7 +2641,7 @@ function renderBookBand(run, perf, accounts, columnKey) {
         ${ruleRow('PSAR', g.psar === null ? '—' : level(g.psar), psarDir,
           g.psarGap === null ? '—' : `${level(g.psarGap, 1)}`, g.psarNear)}
         <div class="book-band-rules-note">${escapeHtml(
-          `${seriesLabel} levels · the book trades the NIFTY future`
+          `${seriesLabel} levels · the book trades the ${isSilverBook ? 'SILVERMIC' : 'NIFTY'} future`
           + (basis === null ? '' : `, currently ${basis >= 0 ? '+' : ''}${level(basis, 1)} away`))}</div>
       </div>
 

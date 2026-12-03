@@ -15,7 +15,7 @@ import json
 import logging
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 
 import database as db
@@ -56,7 +56,7 @@ GST_RATE = 0.18                # on brokerage + exchange + SEBI
 
 
 def charge_breakdown(
-    turnover_buy: float, turnover_sell: float, orders: int = 2
+    turnover_buy: float, turnover_sell: float, orders: int = 2, *, exchange: str = "NFO"
 ) -> dict[str, float]:
     """Itemised round-trip cost stack, per component.
 
@@ -88,28 +88,38 @@ def charge_breakdown(
 
     # Rupee-rounded levies. A fractional rupee cannot be charged, and rounding
     # only the final total would drift from the contract note by up to a rupee.
-    stt = float(round(STT_RATE_SELL * sell_value))
-    stamp = float(round(STAMP_RATE_BUY * buy_value))
-
-    exchange = EXCHANGE_TXN_RATE * total_turnover
+    if exchange.upper() == "MCX":
+        stt = float(round(0.0001 * sell_value))
+        exchange_rate = 0.000021
+        stamp_rate = 0.00002
+    else:
+        stt = float(round(STT_RATE_SELL * sell_value))
+        exchange_rate = EXCHANGE_TXN_RATE
+        stamp_rate = STAMP_RATE_BUY
+    stamp = float(round(stamp_rate * buy_value))
+    exchange_charge = exchange_rate * total_turnover
     sebi = SEBI_RATE * total_turnover
-    gst = GST_RATE * (brokerage + exchange + sebi)
-    total = brokerage + stt + stamp + exchange + sebi + gst
+    gst = GST_RATE * (brokerage + exchange_charge + sebi)
+    total = brokerage + stt + stamp + exchange_charge + sebi + gst
 
     return {
         "brokerage": round(brokerage, 2),
         "stt": round(stt, 2),
         "stamp_duty": round(stamp, 2),
-        "exchange": round(exchange, 2),
+        "exchange": round(exchange_charge, 2),
         "sebi": round(sebi, 2),
         "gst": round(gst, 2),
         "total": round(total, 2),
     }
 
 
-def estimate_charges(turnover_buy: float, turnover_sell: float, orders: int = 2) -> float:
+def estimate_charges(
+    turnover_buy: float, turnover_sell: float, orders: int = 2, *, exchange: str = "NFO"
+) -> float:
     """Round-trip charge total for the given leg turnovers."""
-    return charge_breakdown(turnover_buy, turnover_sell, orders)["total"]
+    return charge_breakdown(
+        turnover_buy, turnover_sell, orders, exchange=exchange
+    )["total"]
 
 
 def breakeven_points(
@@ -206,12 +216,35 @@ class OrderManager:
         return self._client
 
     # -- utilities -------------------------------------------------------
-    def current_symbol(self, now: Optional[datetime] = None) -> str:
+    def _silvermic_book(self, strategy_id: Optional[str]) -> bool:
+        if not strategy_id:
+            return False
+        try:
+            from config import strategy_configs
+
+            return any(
+                cfg.id == strategy_id and cfg.source == "silvermic"
+                for cfg in strategy_configs()
+            )
+        except Exception:
+            return strategy_id.startswith("silvermic-")
+
+    def exchange_for_strategy(self, strategy_id: Optional[str]) -> str:
+        return "MCX" if self._silvermic_book(strategy_id) else "NFO"
+
+    def current_symbol(
+        self, now: Optional[datetime] = None, *, strategy_id: Optional[str] = None
+    ) -> str:
+        if self._silvermic_book(strategy_id):
+            return self.client.silvermic_front_month_symbol(now)
         if get_execution_mode() == LIVE:
             # Same early-rollover window as PAPER, resolved against Kite's dump
             # so the symbol is one the broker actually lists.
             return self.client.front_month_symbol(now)
         return future_symbol(now)
+
+    def current_symbol_for_strategy(self, strategy_id: str) -> str:
+        return self.current_symbol(strategy_id=strategy_id)
 
     def _price(
         self, symbol: str, payload: dict[str, Any], allow_payload_price: bool
@@ -226,8 +259,21 @@ class OrderManager:
         a symbol with no quote at all, and only where the payload is not carrying
         a signal-source price.
         """
-        # An order needs the freshest price, so bypass the quote cache here.
-        ltp = self.client.get_ltp(symbol, max_age=0)
+        # An order needs the freshest price, so bypass the quote cache here. A
+        # Silver holiday is not represented by the app's NSE calendar; require a
+        # recent exchange timestamp rather than accepting Kite's last stale LTP.
+        if symbol.startswith("SILVERMIC"):
+            quote = self.client.get_quote(symbol, max_age=0)
+            quote_at = _parse_ts((quote or {}).get("timestamp"))
+            if (
+                not quote
+                or quote_at is None
+                or abs((datetime.now(db.IST) - quote_at).total_seconds()) > 600
+            ):
+                return None
+            ltp = quote.get("last_price")
+        else:
+            ltp = self.client.get_ltp(symbol, max_age=0)
         if ltp:
             return float(ltp)
         if allow_payload_price:
@@ -251,17 +297,38 @@ class OrderManager:
         back to the same adverse-tick approximation :func:`apply_slippage` has
         always used, so a quote without depth grades exactly as before.
         """
+        instrument = (
+            self.client.instrument_for_symbol(symbol)
+            if symbol.startswith("SILVERMIC") else None
+        )
+        tick_size = float((instrument or {}).get("tick_size") or settings.tick_size)
         return fill.simulate_fill(
             symbol,
             side,
             quantity,
             ltp=reference,
             depth=depth,
-            tick_size=settings.tick_size,
+            tick_size=tick_size,
             slippage_ticks=settings.slippage_ticks,
         )
 
-    def _lot_size(self, symbol: str, mode: str) -> int:
+    def _lot_size(
+        self, symbol: str, mode: str, strategy_id: Optional[str] = None
+    ) -> int:
+        if self._silvermic_book(strategy_id) or symbol.startswith("SILVERMIC"):
+            instrument = self.client.instrument_for_symbol(symbol)
+            if not instrument or instrument.get("instrument_type") != "FUT":
+                raise ValueError(f"{symbol} is not a verified MCX SILVERMIC futures contract")
+            lot_size = int(instrument.get("lot_size") or 0)
+            if lot_size <= 0:
+                raise ValueError(f"Kite returned an invalid lot size for {symbol}")
+            expected = self.client.silvermic_front_month_symbol()
+            if symbol != expected:
+                raise ValueError(
+                    f"{symbol} is not the current MCX SILVERMIC contract "
+                    f"({expected or 'none available'})"
+                )
+            return lot_size
         if mode == LIVE:
             instrument = self.client.instrument_for_symbol(symbol)
             if not instrument or instrument.get("instrument_type") != "FUT":
@@ -292,6 +359,12 @@ class OrderManager:
         """
         if mode == LIVE:
             futures = {item["tradingsymbol"] for item in self.client.nifty_future_instruments()}
+        elif symbol.startswith("SILVERMIC"):
+            futures = {
+                str(item.get("tradingsymbol"))
+                for item in self.client._load_instruments("MCX")
+                if item.get("tradingsymbol")
+            }
         else:
             futures = None
         out: list[dict[str, Any]] = []
@@ -302,10 +375,29 @@ class OrderManager:
             if futures is not None:
                 if held not in futures:
                     continue
-            elif contract_expiry(held) is None:
+            elif futures is None and contract_expiry(held) is None:
+                continue
+            elif futures is not None and held not in futures:
                 continue
             out.append(position)
         return out
+
+    def _contract_expiry(self, symbol: str) -> Optional[date]:
+        expiry = contract_expiry(symbol)
+        if expiry is not None:
+            return expiry
+        if not symbol.startswith("SILVERMIC"):
+            return None
+        instrument = self.client.instrument_for_symbol(symbol)
+        raw = (instrument or {}).get("expiry")
+        try:
+            return (
+                raw.date() if isinstance(raw, datetime)
+                else raw if isinstance(raw, date)
+                else date.fromisoformat(str(raw)[:10])
+            )
+        except (TypeError, ValueError):
+            return None
 
     def _expired_positions(
         self, mode: str, strategy_id: Optional[str] = None
@@ -324,8 +416,18 @@ class OrderManager:
         """
         out: list[dict[str, Any]] = []
         for position in db.get_open_positions(mode=mode, strategy_id=strategy_id):
-            expiry = contract_expiry(str(position["symbol"]))
-            if expiry is not None and _expiry_has_passed(expiry):
+            symbol = str(position["symbol"])
+            expiry = self._contract_expiry(symbol)
+            if expiry is None:
+                continue
+            if symbol.startswith("SILVERMIC"):
+                status = market_status(exchange="MCX")
+                close_at = datetime.fromisoformat(status["session_close"])
+                now = datetime.now(close_at.tzinfo)
+                expired = expiry < now.date() or (expiry == now.date() and now > close_at)
+            else:
+                expired = _expiry_has_passed(expiry)
+            if expired:
                 out.append(position)
         return out
 
@@ -344,10 +446,14 @@ class OrderManager:
         before the front month's expiry is the old leg, while one in a *later*
         month is not a rollover at all and is refused as double exposure.
         """
-        front_month_expiry = contract_expiry(future_symbol(rollover_days=0))
+        if symbol.startswith("SILVERMIC"):
+            contracts = self.client.silvermic_future_contracts()
+            front_month_expiry = contracts[0].get("_expiry_date") if contracts else None
+        else:
+            front_month_expiry = contract_expiry(future_symbol(rollover_days=0))
         out: list[dict[str, Any]] = []
         for position in self._other_contract_positions(symbol, mode, strategy_id):
-            held_expiry = contract_expiry(str(position["symbol"]))
+            held_expiry = self._contract_expiry(str(position["symbol"]))
             if held_expiry is None:
                 continue
             if front_month_expiry is None or held_expiry <= front_month_expiry:
@@ -502,7 +608,13 @@ class OrderManager:
         return float(db.get_account()["balance"])
 
     def _required_margin(
-        self, symbol: str, action: str, quantity: int, mode: str, price: Optional[float]
+        self,
+        symbol: str,
+        action: str,
+        quantity: int,
+        mode: str,
+        price: Optional[float],
+        lot_size: Optional[int] = None,
     ) -> tuple[float, bool]:
         """Margin needed for an entry, and whether the figure is authoritative.
 
@@ -517,7 +629,7 @@ class OrderManager:
             )
             if exact is not None:
                 return exact, True
-        lots = max(1, quantity // max(1, settings.lot_size))
+        lots = max(1, quantity // max(1, lot_size or settings.lot_size))
         return lots * float(settings.lot_margin), False
 
     # -- order reconciliation --------------------------------------------
@@ -905,7 +1017,8 @@ class OrderManager:
         signal_id = str(payload.get("signal_id") or payload.get("id") or "").strip() or None
         mode = mode or get_execution_mode()
         symbol = str(payload.get("symbol") or payload.get("ticker") or "").strip().upper()
-        symbol = symbol or self.current_symbol()
+        symbol = symbol or self.current_symbol(strategy_id=strategy_id)
+        exchange = self.exchange_for_strategy(strategy_id)
 
         def reject(reason: str) -> ExecutionResult:
             db.record_signal(
@@ -917,6 +1030,8 @@ class OrderManager:
 
         if action not in VALID_ACTIONS:
             return reject(f"Unknown action {action!r}; expected one of {sorted(VALID_ACTIONS)}")
+        if self._silvermic_book(strategy_id) and mode == LIVE:
+            return reject("SILVERMIC books are PAPER-only; MCX live execution is disabled")
 
         if action in {BUY, SELL} and self.book_paused(strategy_id):
             return reject(
@@ -930,8 +1045,17 @@ class OrderManager:
         # Both LIVE and PAPER trade only inside the NSE session. Exits (FLAT,
         # PANIC) are never blocked: a position that cannot be closed is worse
         # than one that cannot be opened.
-        if action not in {FLAT, PANIC} and not is_market_open():
-            return reject(f"Outside market hours ({market_status()['reason']})")
+        open_now = (
+            is_market_open(exchange=exchange) if exchange == "MCX" else is_market_open()
+        )
+        if action not in {FLAT, PANIC} and not open_now:
+            market = (
+                market_status(exchange=exchange)
+                if exchange == "MCX" else market_status()
+            )
+            return reject(
+                f"Outside market hours ({market['reason']})"
+            )
 
         age = _signal_age_seconds(payload)
         max_age = int(payload.get("max_age_seconds") or 300)
@@ -951,7 +1075,9 @@ class OrderManager:
                             f"({health.get('error') or health.get('state') or 'token expired'}). "
                             "Re-login from the dashboard."
                         )
-                sync_error = self._live_position_sync_error()
+                sync_error = (
+                    self._live_position_sync_error(mode) if mode == LIVE else None
+                )
                 if sync_error:
                     return reject(sync_error)
                 if action == FLAT:
@@ -1047,7 +1173,7 @@ class OrderManager:
                 ),
             )
         try:
-            lot_size = self._lot_size(symbol, mode)
+            lot_size = self._lot_size(symbol, mode, strategy_id)
             qty = lots * lot_size
             current = self._current_net_lots(symbol, mode, lot_size, strategy_id)
         except (TypeError, ValueError) as exc:
@@ -1191,7 +1317,7 @@ class OrderManager:
 
         needed_lots = abs(lots)
         required_margin, margin_is_exact = self._required_margin(
-            symbol, action, qty, mode, price
+            symbol, action, qty, mode, price, lot_size=lot_size
         )
         available = self._margin_available(mode)
         if available < required_margin:
@@ -1223,6 +1349,7 @@ class OrderManager:
             # The book's mode, so a paper book cannot submit a real order just
             # because the process is armed.
             mode=mode,
+            exchange=self.exchange_for_strategy(strategy_id),
         )
         submit_ms = round((time.perf_counter() - submit_started) * 1000.0, 1)
         order_id = ack.get("order_id")
@@ -1486,7 +1613,12 @@ class OrderManager:
             exit_price = float(ack.get("average_price") or fill)
             turnover_buy = exit_price * filled_quantity if side == BUY else pos["entry_price"] * filled_quantity
             turnover_sell = exit_price * filled_quantity if side == SELL else pos["entry_price"] * filled_quantity
-            charges = estimate_charges(turnover_buy, turnover_sell)
+            trade_exchange = (
+                "MCX" if str(pos["symbol"]).startswith("SILVERMIC") else "NFO"
+            )
+            charges = estimate_charges(
+                turnover_buy, turnover_sell, exchange=trade_exchange
+            )
             try:
                 trade = db.close_position(
                     pos["id"], exit_price, fees=charges, exit_reason=reason,

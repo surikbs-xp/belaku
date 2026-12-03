@@ -43,13 +43,13 @@ additionally pinned to `WARNING`, because at `DEBUG` it prints the
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api/portfolio` | Balance, margin utilisation, realised/unrealised PnL |
-| `GET` | `/api/positions?status=all\|open\|closed` | Nifty futures positions |
+| `GET` | `/api/positions?status=all\|open\|closed` | Futures positions across NFO and MCX |
 | `GET` | `/api/equity?limit=` | Cumulative equity curve |
 | `GET` | `/api/trades?limit=&mode=` | Settled round trips with fees and net PnL |
 | `GET` | `/api/analytics` | Trade statistics (KPIs, streaks, breakdowns) |
-Both strategies execute on the NIFTY future, so there is one ledger and no
-venue parameter. A `venue` switch that silently changed ledgers would make a
-wrong number look like a real one.
+The API reads the shared futures ledger for both NIFTY and SILVERMIC books;
+positions and orders retain their strategy id, symbol and mode. The Silver
+books are PAPER-only and cannot be switched to LIVE through `/api/books/mode`.
 
 ## Ledger
 
@@ -98,18 +98,19 @@ no longer shows them. Kept because they are still served.
 | `POST` | `/api/books/stop` | `{"strategy_id":str,"stop":float,"confirm":true}` or `{"strategy_id":str,"distance":float,"confirm":true}` | Move one book's stop, by price or by points from the live mark. Tightening only; a looser level is refused. |
 | `POST` | `/api/books/manual-order` | `{"strategy_id":str,"action":"BUY\|SELL","qty_lots":int,"confirm":true}` | Place a manual entry for one book |
 
-The per-book endpoints are what the two strategy panels use. Each is scoped to
+The per-book endpoints are what the strategy panels use. Each is scoped to
 one `strategy_id`, so pausing or squaring off one book never touches the other's
 position in the same contract. `/api/books/mode` refuses `LIVE → PAPER` while
-that book still holds a live position, and requires `confirm=true` to arm `LIVE`.
+that book still holds a live position, requires `confirm=true` to arm NIFTY
+books LIVE, and refuses LIVE for the PAPER-only SILVERMIC books.
 
 `/api/books/manual-order` is routed through the same path as an automated
-signal, so a manual entry inherits the NSE session gate, the pause switch, the
+signal, so a manual entry inherits that book's exchange session gate, the pause switch, the
 duplicate-entry guard, the lot and margin limits and the rollover rules. The
 operator chooses the direction; the risk rules are not optional. It requires
 `confirm=true` because in `LIVE` it places a real order.
 
-There is no stop-loss to configure: the signal is the only exit on both books.
+There is no stop-loss to configure: the signal is the only exit on all books.
 
 ## Guards
 

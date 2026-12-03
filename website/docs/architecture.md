@@ -155,11 +155,11 @@ placed, and a transition gate would then treat every later bar as unchanged and
 never enter. A run of bullish bars still produces exactly one entry: once the
 position is long there is nothing left to do.
 
-The **same rule runs in both books and both modes.** The GIFT index book is
+The **same rule runs in both NIFTY books and both modes.** The GIFT index book is
 settled first and outside the session gate, because it prices an index that trades
 ~20 hours and it is the venue comparison the index book exists to make; only the
 futures leg waits for the session. See
-[Execution](/execution#two-strategies-one-instrument).
+[Execution](/execution#nifty-books-one-instrument).
 
 ## Why the dashboard is a poll, not a websocket
 

@@ -54,6 +54,20 @@ from portfolio import get_aggregator
 log = logging.getLogger("engine")
 
 
+def _execution_symbol(manager: Any, strategy_id: str) -> str:
+    resolver = getattr(manager, "current_symbol_for_strategy", None)
+    if callable(resolver):
+        return str(resolver(strategy_id) or "")
+    return str(manager.current_symbol() or "")
+
+
+def _book_exchange(manager: Any, strategy_id: str, source: Any = None) -> str:
+    resolver = getattr(manager, "exchange_for_strategy", None)
+    if callable(resolver):
+        return str(resolver(strategy_id))
+    return "MCX" if str(getattr(source, "key", "")).startswith("MCX:") else "NFO"
+
+
 def _trade_alert(
     kind: str,
     detail: str,
@@ -274,6 +288,7 @@ class StrategyEngine:
                     lots=cfg.lots,
                     display_name=cfg.name or cfg.id,
                     live=getattr(cfg, "live", False),
+                    paper_only=getattr(cfg, "paper_only", False),
                 )
             )
         if not runs:
@@ -607,7 +622,7 @@ class StrategyEngine:
 
         mode = run.mode() if run is not None else get_execution_mode()
         manager = get_order_manager()
-        symbol = manager.current_symbol()
+        symbol = _execution_symbol(manager, book)
         if not symbol:
             return None
 
@@ -812,7 +827,7 @@ class StrategyEngine:
         manager = get_order_manager()
         mode = run.mode() if run is not None else get_execution_mode()
         book = run.id if run is not None else self.strategy_id
-        symbol = manager.current_symbol()
+        symbol = _execution_symbol(manager, book)
         if not symbol:
             return None
         quantity = sum(
@@ -1138,7 +1153,11 @@ class StrategyEngine:
 
         signal = verdict.signal
         self._last_signal = signal
-        market_open = market_status()["is_open"]
+        market_open = (
+            market_status(exchange="MCX")["is_open"]
+            if getattr(run.source, "key", "").startswith("MCX:")
+            else market_status()["is_open"]
+        )
 
         def decision(action: Optional[str], reason: str, **extra: Any) -> dict[str, Any]:
             # Every decision is logged, not just the ones that place an order.
@@ -1400,7 +1419,7 @@ class StrategyEngine:
             allowed = get_aggregator().authorise(
                 run.id,
                 action,
-                manager.current_symbol() or "",
+                _execution_symbol(manager, run.id),
                 int(run.lots),
                 lot_size=int(getattr(settings, "lot_size", 65)),
                 mode=run.mode(),
@@ -1642,8 +1661,8 @@ class StrategyEngine:
         """
         if direction == 0:
             return False
-        symbol = get_order_manager().current_symbol()
         book = run.id if run is not None else self.strategy_id
+        symbol = _execution_symbol(get_order_manager(), book)
         quantity = sum(
             int(position["quantity"]) * int(position["position_key"])
             for position in db.get_open_positions(
@@ -1703,8 +1722,9 @@ class StrategyEngine:
         # This book's mode, not the bot's. A run that did not opt into live keeps
         # its paper ledger even when the bot is armed.
         mode = run.mode() if run is not None else get_execution_mode()
-        symbol = manager.current_symbol()
-        market = market_status()
+        symbol = _execution_symbol(manager, book)
+        exchange = _book_exchange(manager, book, run.source if run else None)
+        market = market_status(exchange=exchange) if exchange == "MCX" else market_status()
 
         # A contract that has stopped trading cannot fill anything. Refusing here
         # covers both modes, so a stale-symbol PAPER entry cannot silently book a
@@ -1723,7 +1743,7 @@ class StrategyEngine:
             reason = (
                 f"{action} signal refused: {symbol} expired on {expiry.isoformat()} "
                 "(last Tuesday) and has no venue left. The engine trades "
-                f"{future_symbol()}; an open position in the expired contract is an "
+                f"{_execution_symbol(manager, book)}; an open position in the expired contract is an "
                 "expiry to resolve by hand."
             )
             with self._lock:
@@ -1739,7 +1759,17 @@ class StrategyEngine:
         # until it is squared off. The order manager enforces this too; checking
         # here means the dashboard reports the block as a rollover state rather
         # than as an unexplained rejection, and the signal is recorded once.
-        rollover = self.enforce_rollover()
+        if exchange == "MCX":
+            expired_positions = manager._expired_positions(mode, book)
+            rollover = {
+                "entries_blocked": bool(expired_positions),
+                "open_symbol": ", ".join(
+                    sorted({str(position["symbol"]) for position in expired_positions})
+                ),
+                "open_expiry": "expired MCX contract",
+            }
+        else:
+            rollover = self.enforce_rollover()
         if rollover.get("entries_blocked"):
             reason = (
                 f"{action} signal refused: {rollover['open_symbol']} stopped trading on "
@@ -1806,9 +1836,9 @@ class StrategyEngine:
             # tracks the active run only, so a 60-minute book's order was stamped
             # with the 15-minute book's bar - and the duplicate guard then
             # compared it against the wrong row.
-            "signal_id": f"NIFTY-{action}-{book}-{run.state.last_bar_at if run is not None else self._last_bar_at}",
+            "signal_id": f"{exchange}-{action}-{book}-{run.state.last_bar_at if run is not None else self._last_bar_at}",
             "strategy": book,
-            "source": "NIFTY_ENGINE",
+            "source": f"{exchange}_ENGINE",
             "signal_detail": detail,
             "max_age_seconds": max_age_seconds or self._signal_max_age(),
         }
@@ -1826,7 +1856,7 @@ class StrategyEngine:
 
         try:
             result = manager.process_signal(
-                payload, source="ENGINE", strategy_id=book, mode=mode
+                payload, source=f"{exchange}_ENGINE", strategy_id=book, mode=mode
             )
         except Exception as exc:  # pragma: no cover - defensive
             log.exception("Engine execution failed")
@@ -2073,7 +2103,9 @@ class StrategyEngine:
             "previous", closed_candles[:-1], prior_closed_bar_at, params
         )
 
-        market = market_status()
+        manager = get_order_manager()
+        exchange = _book_exchange(manager, self.run.id, self.run.source)
+        market = market_status(exchange=exchange) if exchange == "MCX" else market_status()
         with self._lock:
             payload = self.state.to_dict()
         payload["feed"] = feed.status()
@@ -2093,8 +2125,8 @@ class StrategyEngine:
         payload["previous_conditions"] = previous_verdict.conditions if previous_verdict else None
         payload["previous_bar_at"] = prior_closed_bar_at
         payload["market"] = market
-        payload["execution_symbol"] = get_order_manager().current_symbol()
-        mode = get_execution_mode()
+        payload["execution_symbol"] = _execution_symbol(manager, self.run.id)
+        mode = self.run.mode()
         payload["mode"] = mode
         payload["will_execute"] = bool(market["is_open"] or mode == PAPER)
         payload["paused"] = get_order_manager().paused
