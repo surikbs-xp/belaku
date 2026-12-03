@@ -354,8 +354,29 @@ function renderStatus(status) {
   const mode = status.mode;
   applyBotName(status.bot_name);
   const market = status.market || {};
-  setPill('pill-market', market.is_open ? 'Market open' : 'Market closed', market.is_open ? 'live' : 'idle');
+  setPill('pill-market', market.is_open ? 'NFO open' : 'NFO closed', market.is_open ? 'live' : 'idle');
   $('pill-market').title = market.reason || 'Market status unavailable';
+  const mcx = status.mcx || {};
+  const mcxMarket = mcx.market || {};
+  const mcxVerified = mcxMarket.calendar_known === true;
+  const mcxLabel = mcxMarket.is_open
+    ? `MCX open${mcxVerified ? '' : ' · LIVE calendar unverified'}`
+    : 'MCX closed';
+  setPill('pill-mcx-market', mcxLabel,
+    mcxMarket.is_open ? (mcxVerified ? 'live' : 'paper') : 'idle');
+  $('pill-mcx-market').title = mcxMarket.reason || 'MCX market status unavailable';
+
+  const silverQuote = mcx.quote || {};
+  const silverPrice = num(silverQuote.last_price);
+  setText('e-mcx-price', silverPrice === null ? '—' : inr(silverPrice, 2));
+  const lastTradeAt = silverQuote.timestamp
+    ? formatIstTimestamp(silverQuote.timestamp)
+    : null;
+  const quoteAge = num(silverQuote.age_seconds);
+  setText('e-mcx-tick', silverPrice === null
+    ? (mcx.quote_error || 'No SILVERMIC quote available')
+    : `${silverQuote.source === 'KITE' ? 'Quote' : 'Cached quote'} ${timeAgo(quoteAge)}`
+      + (lastTradeAt ? ` · last trade ${lastTradeAt} IST` : ''));
 
   // The mark loop ticks every ENGINE_INTERVAL_SECONDS; a stale tick means that
   // thread died even though the API is still answering.
@@ -701,7 +722,8 @@ function renderBookPerformance() {
     const book = perf[run.id] || {};
     const acct = accounts[run.id] || {};
     const trades = book.trades ?? 0;
-    const net = num(book.net_pnl);
+    const net = num(book.net_pnl)
+      ?? (Number(trades) === 0 && !(Number((run.state || {}).open_units) || 0) ? 0 : null);
     const equity = num(acct.equity);
     const mode = acct.mode || run.mode || 'PAPER';
     const pf = num(book.profit_factor);
@@ -2314,6 +2336,10 @@ function renderGroupSummary(books, perf, accounts) {
     trades += Number(book.trades) || 0;
     openUnits += Number((run.state || {}).open_units) || 0;
   }
+  if (!havePnl && trades === 0
+      && books.every((run) => !(Number((run.state || {}).open_units) || 0))) {
+    havePnl = true;
+  }
 
   const positionText = openUnits === 0
     ? 'Flat'
@@ -2363,9 +2389,17 @@ function renderStrategies(payload) {
 
   // Books that net against the same broker contract share a group. Keep each
   // group's timeframe order stable so the paired books are easy to compare.
+  const mcxMarket = state.status?.mcx?.market;
+  const mcxClose = mcxMarket?.session_close?.slice(11, 16);
+  const silverNote = mcxMarket
+    ? `MCX · ${mcxMarket.is_open ? 'open' : 'closed'}`
+      + (mcxClose ? ` · closes ${mcxClose} IST` : '')
+      + (mcxMarket.is_open && mcxMarket.calendar_known !== true
+        ? ' · LIVE calendar unverified' : '')
+    : 'MCX · market status unavailable';
   const columns = [
     { key: 'nifty', title: 'NIFTY futures', note: 'NSE · NFO execution' },
-    { key: 'silvermic', title: 'SILVERMIC', note: 'MCX · PAPER only' },
+    { key: 'silvermic', title: 'SILVERMIC', note: silverNote },
   ];
 
   const buckets = new Map(columns.map((c) => [c.key, []]));
@@ -2512,7 +2546,14 @@ function renderBookBand(run, perf, accounts, columnKey) {
   const acctSource = acct.source === 'zerodha' ? 'Zerodha' : 'ledger';
 
   const open = num(st.open_units) || 0;
+  const shownPnl = pnl === null && Number(trades) === 0 && open === 0 ? 0 : pnl;
   const positionText = open === 0 ? 'Flat' : `${open > 0 ? 'Long' : 'Short'} ${Math.abs(open)}`;
+  const lastBarAt = isSilverBook && typeof src.last_bar_at === 'string'
+    ? src.last_bar_at.slice(11, 16)
+    : null;
+  const refreshedAt = isSilverBook && src.last_refresh_at
+    ? istClock(src.last_refresh_at)
+    : null;
 
   // What the book is doing next, in words. The verdict ships a compact string
   // ("close=… psar=… ST bullish confirm BUY 2/2 SELL 0/2") which is useful in a
@@ -2677,7 +2718,7 @@ function renderBookBand(run, perf, accounts, columnKey) {
         </span>` : ''}
         <span class="book-band-foot-item">
           <span class="book-band-foot-label">P&amp;L</span>
-          <span class="book-band-foot-value ${pnlClass(pnl)}">${pnl === null ? '—' : signedInr(pnl)}</span>
+          <span class="book-band-foot-value ${pnlClass(shownPnl)}">${shownPnl === null ? '—' : signedInr(shownPnl)}</span>
         </span>
         <span class="book-band-foot-item" title="${escapeHtml(
           `${trades} trade${trades === 1 ? '' : 's'}${trades ? ` · win ${book.win_rate ?? 0}%` : ''}`
@@ -2689,6 +2730,8 @@ function renderBookBand(run, perf, accounts, columnKey) {
 
       <p class="strategy-detail${err ? ' is-bad' : ''}" title="${escapeHtml(detail)}">
         ${escapeHtml(err ? detail : singleFooter)}
+        ${lastBarAt ? `<span class="book-band-data-freshness">Last closed bar ${escapeHtml(lastBarAt)} IST${
+          refreshedAt ? ` · refreshed ${escapeHtml(refreshedAt)} IST` : ''}</span>` : ''}
       </p>
     </article>`;
 }

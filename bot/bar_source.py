@@ -883,8 +883,7 @@ class SilverMicroBarSource:
                 "last_refresh_at": self._at.isoformat() if self._at else None,
                 "failures": self._failures,
                 "error": self._last_error,
-                "tradeable": False,
-                "mode": "PAPER",
+                "tradeable": True,
             }
 
 

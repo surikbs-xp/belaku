@@ -3043,6 +3043,8 @@ def test_status_exposes_the_contract_expiry_for_the_exec_panel(monkeypatch, tmp_
     assert payload["symbol"]["expiry"]
     assert payload["symbol"]["next_expiry"]
     assert payload["symbol"]["expiry"] != payload["symbol"]["next_expiry"]
+    assert payload["mcx"]["market"]["session_close"]
+    assert "quote_error" in payload["mcx"]
     # The banner reads the same status, so it is populated on the first poll too.
     assert payload["engine"]["rollover"]["expiry_label"] == payload["symbol"]["expiry"]
 
@@ -11485,6 +11487,54 @@ def test_mcx_session_uses_dst_close_and_verified_holiday_calendar() -> None:
     assert winter["calendar_known"] is True
     assert "mcxindia.com" in winter["calendar_source"]
     assert summer["is_open"] is False
+
+
+def test_mcx_dashboard_status_exposes_quote_and_cached_fallback(monkeypatch) -> None:
+    market = {
+        "is_open": True,
+        "calendar_known": True,
+        "session_close": "2026-12-03T23:55:00+05:30",
+    }
+    monkeypatch.setattr(
+        bot_app, "market_status", lambda *, exchange: market if exchange == "MCX" else None
+    )
+
+    class FakeClient:
+        quote = {
+            "last_price": 164_397.0,
+            "timestamp": "2026-12-03T17:13:22+05:30",
+        }
+
+        def silvermic_front_month_symbol(self):
+            return "SILVERMIC27FEBFUT"
+
+        def get_quote(self, symbol):
+            assert symbol == "SILVERMIC27FEBFUT"
+            return self.quote
+
+        def price_age(self, symbol):
+            assert symbol == "SILVERMIC27FEBFUT"
+            return 1.26
+
+        def latest_known_price(self, symbol):
+            assert symbol == "SILVERMIC27FEBFUT"
+            return 164_397.0
+
+    client = FakeClient()
+    status = bot_app._mcx_dashboard_status(client)
+    assert status["market"] == market
+    assert status["quote"] == {
+        "last_price": 164_397.0,
+        "timestamp": "2026-12-03T17:13:22+05:30",
+        "age_seconds": 1.3,
+        "source": "KITE",
+    }
+    assert status["quote_error"] is None
+
+    client.quote = None
+    fallback = bot_app._mcx_dashboard_status(client)
+    assert fallback["quote"]["source"] == "CACHE"
+    assert fallback["quote_error"] == "Showing last cached SILVERMIC price"
 
 
 def test_mcx_holiday_calendar_blocks_unconfigured_special_sessions() -> None:

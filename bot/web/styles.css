@@ -586,7 +586,8 @@ body {
 }
 
 /* ── Quote row ──────────────────────────────────────────────────────── */
-/* Five numbers on one line. The old strip gave three of them a card each, which
+/* Quotes and contract details share one compact row. The old strip gave three
+   of them a card each, which
    cost ~300px of vertical space and pushed the strategy cards below the fold on
    a laptop - the one thing this page exists to show. */
 .quote-row {
@@ -1582,9 +1583,14 @@ body {
   font-size: 0.65rem;
   border-top: 1px solid var(--edge-soft);
   color: var(--ink-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+.book-band-data-freshness {
+  display: block;
+  margin-top: 0.12rem;
+  color: var(--ink-3);
+  font-size: 0.58rem;
 }
 
 .strategy-detail.is-bad { color: var(--bad); }
@@ -3195,7 +3201,6 @@ button.cal-cell:hover { border-color: #2c3c5c; filter: brightness(1.15); }
   font-variant-numeric: tabular-nums;
   color: var(--ink-1);
 }
-
 .book-group-summary-value.pos { color: var(--good); }
 .book-group-summary-value.neg { color: var(--bad); }
 

@@ -67,6 +67,7 @@
       </div>
       <div class="header-status-row">
         <span id="pill-market" class="pill pill-idle">Market —</span>
+        <span id="pill-mcx-market" class="pill pill-idle">MCX —</span>
         <span id="pill-feed" class="pill pill-idle">GIFT —</span>
         <span id="pill-loop" class="pill pill-idle">Loop —</span>
         <!-- Signal-path latency: bar close to verdict, and verdict to fill.
@@ -170,9 +171,7 @@
       </div>
     </div>
 
-    <!-- Prices, as one compact row rather than two large quote cards. The GIFT
-         level, the future and the basis are three numbers; cards gave each a
-         third of the page and pushed the strategies off the first screen. -->
+    <!-- Prices, as one compact row rather than large quote cards. -->
     <div class="quote-row">
       <div class="quote-item">
         <span id="e-signal-source-label" class="quote-label">Signal source</span>
@@ -188,6 +187,11 @@
         <span class="quote-label">Basis</span>
         <span id="e-exec-basis" class="quote-number">—</span>
         <span id="e-exec-symbol" class="quote-note">—</span>
+      </div>
+      <div class="quote-item">
+        <span class="quote-label">SILVERMIC future</span>
+        <span id="e-mcx-price" class="quote-number">—</span>
+        <span id="e-mcx-tick" class="quote-note">Awaiting MCX quote…</span>
       </div>
       <div class="quote-item quote-item-meta">
         <span class="quote-label">Contract</span>

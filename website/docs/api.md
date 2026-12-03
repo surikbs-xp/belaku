@@ -19,7 +19,9 @@ Base URL: `http://127.0.0.1:9000`
 | `GET` | `/api/holidays` | NSE F&O closure list (`?refresh=true` to refetch) |
 
 `/api/status` is the dashboard's main poll. It returns the engine's current and
-previous verdicts, the feed state, and the resolved strategy configuration.
+previous verdicts, the feed state, the NFO and MCX session clocks, and the
+SILVERMIC quote with its age (falling back to the last cached price when Kite
+cannot provide a live quote).
 
 `/api/logs` reads only the last 512 KB of `LOG_FILE`, so a rotated 5 MB log
 costs one seek rather than a full parse. `level` is a **minimum** severity —

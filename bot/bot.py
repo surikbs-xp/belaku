@@ -337,6 +337,34 @@ def _status_snapshot() -> dict[str, Any]:
         return json.loads(json.dumps(STATUS, default=str))
 
 
+def _mcx_dashboard_status(client: Any) -> dict[str, Any]:
+    market = market_status(exchange="MCX")
+    symbol = client.silvermic_front_month_symbol()
+    quote = client.get_quote(symbol) if symbol else None
+    last_price = (
+        quote["last_price"] if quote
+        else client.latest_known_price(symbol) if symbol
+        else None
+    )
+    quote_age = client.price_age(symbol) if symbol else None
+    return {
+        "market": market,
+        "symbol": symbol or None,
+        "quote": {
+            "last_price": last_price,
+            "timestamp": quote.get("timestamp") if quote else None,
+            "age_seconds": round(quote_age, 1) if quote_age is not None else None,
+            "source": "KITE" if quote else "CACHE",
+        } if last_price is not None else None,
+        "quote_error": (
+            None if quote
+            else "Showing last cached SILVERMIC price"
+            if last_price is not None
+            else "No SILVERMIC quote is currently available from Kite"
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Mark-to-market loop
 # ---------------------------------------------------------------------------
@@ -1012,6 +1040,7 @@ def api_status() -> dict[str, Any]:
         "alerts": {"alerting": notifier.status()},
         "strategy_config": strategy_summary(),
         "market": market,
+        "mcx": _mcx_dashboard_status(client),
         "symbol": {
             "current": manager.current_symbol(),
             "next": (
