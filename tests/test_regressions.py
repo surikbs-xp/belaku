@@ -447,6 +447,51 @@ def test_the_ma_filter_needs_its_own_warm_up() -> None:
     assert strategy.required_bars({"filter_ma": 100}) == 101
     assert strategy.required_bars({"filter_ma": 0}) == 15
     assert strategy.required_bars() == 15
+    assert engine.required_bars({"filter_ma": 100}) == 101
+
+
+def test_strategy_run_warmup_uses_its_filter_params() -> None:
+    from strategy_run import StrategyRun
+
+    class Source:
+        seconds = 3600
+
+        def candles(self):
+            return [{"time": f"bar-{index}"} for index in range(100)]
+
+    run = StrategyRun("ma-book", Source(), params={"filter_ma": 100}, lots=1)
+
+    assert run.evaluate() is None
+    assert run.state.ready is False
+    assert run.state.warmup_have == 100
+    assert run.state.warmup_needed == 101
+
+
+def test_engine_resolution_preserves_per_book_exit_and_filter_params(
+    monkeypatch, tmp_path
+) -> None:
+    eng, _, _ = _overnight_env(monkeypatch, tmp_path)
+    active = eng.run
+    active.params = {"exit": "flat", "filter_ma": 0, "psar_start": 0.02}
+    monkeypatch.setattr(
+        engine,
+        "strategy_params",
+        lambda: {"exit": "flip", "filter_ma": 100, "psar_start": 0.03},
+    )
+
+    resolved = eng._resolved_params(active)
+    assert resolved["exit"] == "flat"
+    assert resolved["filter_ma"] == 0
+    assert resolved["psar_start"] == 0.03
+
+    other = engine.StrategyRun(
+        "other-book",
+        active.source,
+        params={"exit": "flip", "filter_ma": 100, "psar_start": 0.04},
+        lots=1,
+    )
+    eng.runs.append(other)
+    assert eng._resolved_params(other) == other.params
 
 
 def test_strategy_params_carries_the_filters_to_evaluate() -> None:
@@ -1036,7 +1081,7 @@ def test_engine_primes_on_startup_then_acts_on_the_next_bar(monkeypatch, tmp_pat
     ])
     actions = []
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine.strategy, "evaluate", lambda *_args: next(verdicts))
     monkeypatch.setattr(engine, "get_execution_mode", lambda: PAPER)
     monkeypatch.setattr(
@@ -1085,7 +1130,7 @@ def test_engine_logs_closed_gift_candle_and_indicator_values(monkeypatch, caplog
             }]
 
     monkeypatch.setattr(engine, "get_feed", FakeFeed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(
         engine.strategy,
         "evaluate",
@@ -1145,20 +1190,24 @@ def test_engine_exits_an_opposing_paper_position_on_startup(monkeypatch, tmp_pat
             return [{"time": "2026-11-05T10:00:00+05:30"}]
 
     feed = FakeFeed()
-    # A transition into BEAR, so the bar is a fresh signal and the opposing long
-    # is corrected on it.
+    # The GIFT book's flat rule exits on disagreement without reversing.
     verdict = strategy.StrategyVerdict(
-        strategy.BEAR, 95.0, previous_signal=strategy.BULL
+        strategy.NO_SIGNAL, 95.0, previous_signal=strategy.BULL
     )
     captured = []
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine.strategy, "evaluate", lambda *_args: verdict)
     monkeypatch.setattr(engine, "get_execution_mode", lambda: PAPER)
     monkeypatch.setattr(
         engine,
         "get_order_manager",
-        lambda: SimpleNamespace(current_symbol=lambda: "NIFTY"),
+        lambda: SimpleNamespace(
+            current_symbol=lambda: "NIFTY",
+            square_off=lambda *args, **kwargs: SimpleNamespace(
+                ok=True, reason="closed", details={"closed_positions": 1}
+            ),
+        ),
     )
     # The stub mirrors the real signature: the engine now scopes the lookup to
     # the book, so a stub that only accepts `mode` would hide the very argument
@@ -1173,6 +1222,7 @@ def test_engine_exits_an_opposing_paper_position_on_startup(monkeypatch, tmp_pat
         }],
     )
     runner = engine.StrategyEngine()
+    runner.run.params["exit"] = "flat"
     monkeypatch.setattr(
         runner,
         "execute",
@@ -1184,7 +1234,7 @@ def test_engine_exits_an_opposing_paper_position_on_startup(monkeypatch, tmp_pat
     result = runner.evaluate_now()
 
     # The exit ran and the broker call is recorded against it, not an entry.
-    assert result["action"] is None
+    assert result["action"] == "FLAT"
     assert result["result"]["kind"] == "SIGNAL_FLIP"
     assert captured == [], "the opposite side must not open on the exit bar"
 
@@ -1359,6 +1409,33 @@ def test_feed_reports_running_when_reactor_is_reused(monkeypatch) -> None:
     status = feed.status()
     assert status["running"]
     assert not status["starting"]
+
+
+def test_feed_starting_state_expires_while_reactor_stays_alive(monkeypatch) -> None:
+    monkeypatch.setattr(gift_nifty, "_reactor_running", lambda: True)
+
+    feed = GiftNiftyFeed("1minute")
+    feed._ticker = SimpleNamespace()
+    feed.connected = False
+    feed._connection_pending_since = (
+        time.monotonic() - gift_nifty.FEED_CONNECT_GRACE_SECONDS - 1
+    )
+
+    status = feed.status()
+
+    assert status["running"]
+    assert not status["starting"]
+
+
+def test_feed_repeated_connection_errors_do_not_extend_grace(monkeypatch) -> None:
+    feed = GiftNiftyFeed("1minute")
+    feed._connection_pending_since = 100.0
+    monkeypatch.setattr(gift_nifty.time, "monotonic", lambda: 200.0)
+
+    feed._handle_error(None, "network", "connection failed")
+    feed._handle_close(None, "network", "connection closed")
+
+    assert feed._connection_pending_since == 100.0
 
 
 def test_feed_reports_stopped_after_explicit_stop(monkeypatch) -> None:
@@ -1879,7 +1956,7 @@ def test_engine_status_reuses_the_verdict_until_a_new_bar(monkeypatch) -> None:
 
     monkeypatch.setattr(engine, "get_feed", FakeFeed)
     monkeypatch.setattr(engine.strategy, "evaluate", fake_evaluate)
-    monkeypatch.setattr(engine, "required_bars", lambda: 2)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 2)
     monkeypatch.setattr(engine, "market_status", lambda: {"is_open": False})
     monkeypatch.setattr(engine, "get_execution_mode", lambda: PAPER)
 
@@ -2149,6 +2226,40 @@ def test_watchdog_does_not_alert_while_the_feed_is_starting() -> None:
     )
 
     assert alerts == []
+
+
+def test_watchdog_alerts_when_starting_state_has_expired() -> None:
+    wd, _ = _watchdog()
+
+    alerts = wd.check(
+        market_open=True,
+        feed={"connected": False, "starting": False, "error": "websocket closed"},
+        engine={},
+    )
+
+    assert [alert.kind for alert in alerts] == ["FEED_DOWN"]
+
+
+def test_watchdog_restarts_a_disconnected_feed_even_if_reactor_is_running(
+    monkeypatch,
+) -> None:
+    import bot as bot_module
+
+    wd, _ = _watchdog()
+    attempts = []
+    monkeypatch.setattr(
+        bot_module,
+        "_start_gift_feed",
+        lambda reconnect=False: attempts.append(reconnect) or {"error": None},
+    )
+
+    result = wd._supervise_feed(
+        {"connected": False, "running": True, "starting": False},
+        market_open=True,
+    )
+
+    assert result is not None
+    assert attempts == [True]
 
 
 def test_watchdog_alerts_on_a_stop_out_and_a_pause() -> None:
@@ -3746,15 +3857,16 @@ def test_overnight_short_flips_to_long_on_a_bullish_bar(monkeypatch, tmp_path) -
     assert db.get_open_positions(mode=PAPER)[0]["position_key"] == 1
 
 
-def test_overnight_leg_against_an_existing_state_is_closed_but_not_reversed(
+def test_overnight_leg_against_an_existing_state_is_flipped(
     monkeypatch, tmp_path
 ) -> None:
-    """A wrong overnight leg is closed; the reversal needs a fresh signal.
+    """A wrong overnight leg is flipped, whether or not the signal is fresh.
 
-    Closing is unconditional - carrying a leg that opposes the indicators is the
-    bigger risk. But opening the other side on a signal that has been in force all
-    night is exactly the re-entry the transition rule forbids, so the bot goes
-    flat and waits for the pair to form again.
+    The book is asserted at the open rather than gated on a transition. A leg
+    carried over the close was opened on an older state; the morning saying that
+    state is wrong is the one case where acting on a signal that has been in
+    force all night is the point. Requiring ``fresh`` here left the book flat and
+    sat out the move the reconcile exists to catch.
     """
     eng, manager, client = _overnight_env(monkeypatch, tmp_path)
     db.open_position("NIFTY26NOVFUT", 65, 25_000.0, mode=PAPER, source="ENGINE")
@@ -3762,12 +3874,13 @@ def test_overnight_leg_against_an_existing_state_is_closed_but_not_reversed(
     reconciled = eng._reconcile_overnight_position(strategy.BEAR, fresh=False)
 
     assert reconciled is not None
-    assert reconciled["action"] == "FLAT"
-    assert reconciled["closed"] is True
-    assert reconciled["opened"] is False
-    # Closed the long, and did not open the short.
-    assert [o["transaction_type"] for o in client.orders] == ["SELL"]
-    assert db.get_open_positions(mode=PAPER) == []
+    assert reconciled["action"] == "SELL"
+    assert reconciled["opened"] is True
+    # Closed the long, then opened the short.
+    assert [o["transaction_type"] for o in client.orders] == ["SELL", "SELL"]
+    positions = db.get_open_positions(mode=PAPER)
+    assert len(positions) == 1
+    assert positions[0]["position_key"] == -1
 
 
 def test_overnight_reconcile_does_nothing_without_a_position(
@@ -3806,6 +3919,28 @@ def test_overnight_reconcile_does_not_open_opposite_leg_when_close_fails(
     assert positions[0]["position_key"] == 1
 
 
+def test_overnight_reconcile_requires_a_confirmed_close_before_flipping(
+    monkeypatch, tmp_path
+) -> None:
+    eng, manager, client = _overnight_env(monkeypatch, tmp_path)
+    db.open_position("NIFTY26NOVFUT", 65, 25_000.0, mode=PAPER, source="ENGINE")
+    monkeypatch.setattr(
+        manager,
+        "square_off",
+        lambda *args, **kwargs: SimpleNamespace(
+            ok=True, reason="no positions closed", details={"closed_positions": 0}
+        ),
+    )
+
+    reconciled = eng._reconcile_overnight_position(strategy.BEAR, fresh=True)
+
+    assert reconciled is not None
+    assert reconciled["opened"] is False
+    assert "close failed" in reconciled["reason"]
+    assert client.orders == []
+    assert db.get_open_positions(mode=PAPER)[0]["position_key"] == 1
+
+
 def test_overnight_reconcile_runs_in_live(monkeypatch, tmp_path) -> None:
     """LIVE is the mode with the real overnight exposure, so it must be covered."""
     eng, manager, client = _overnight_env(monkeypatch, tmp_path, mode=LIVE)
@@ -3820,18 +3955,51 @@ def test_overnight_reconcile_runs_in_live(monkeypatch, tmp_path) -> None:
     assert db.get_open_positions(mode=LIVE)[0]["position_key"] == -1
 
 
-def test_evaluate_now_closes_an_opposing_overnight_leg_without_reversing(
+def test_overnight_reconcile_uses_the_run_lot_count(monkeypatch, tmp_path) -> None:
+    eng, _, client = _overnight_env(monkeypatch, tmp_path)
+    run = eng.run
+    run.lots = 2
+    db.open_position(
+        "NIFTY26NOVFUT",
+        65,
+        25_000.0,
+        mode=PAPER,
+        source="ENGINE",
+        strategy_id=run.id,
+    )
+
+    reconciled = eng._reconcile_overnight_position(strategy.BEAR, run=run)
+
+    assert reconciled is not None and reconciled["opened"] is True
+    assert client.orders[-1]["quantity"] == 130
+    assert db.get_open_positions(mode=PAPER, strategy_id=run.id)[0]["quantity"] == 130
+
+
+def test_engine_execution_uses_the_run_lot_count(monkeypatch, tmp_path) -> None:
+    eng, _, client = _overnight_env(monkeypatch, tmp_path)
+    run = eng.run
+    run.lots = 2
+
+    result = eng.execute("BUY", "test entry", run=run)
+
+    assert result["ok"] is True
+    assert client.orders[0]["quantity"] == 130
+
+
+def test_evaluate_now_flips_an_opposing_overnight_leg_at_the_open(
     monkeypatch, tmp_path
 ) -> None:
-    """The reconcile runs ahead of the transition gate, but only to *close*.
+    """The reconcile runs ahead of the transition gate and asserts the book.
 
     A long held overnight against a bearish morning bar is wrong, so it is closed
-    on the first in-session bar. The reversal is not taken: the bearish state has
-    been in force since before the close, so it is not a fresh signal, and
-    reversing on it is exactly the re-entry the transition rule forbids. The bot
-    goes flat and waits for the pair to form again.
+    and the short opened on the first in-session bar. The bearish state has been
+    in force since before the close, so it is not a fresh transition - but a
+    held-over leg is judged against the morning's state, not against whether that
+    state is new. Leaving it flat waited for an unrelated flip and missed the
+    move.
     """
     eng, manager, client = _overnight_env(monkeypatch, tmp_path)
+    _pin_signal_clock(monkeypatch, datetime(2026, 11, 16, 9, 15, tzinfo=IST))
     db.open_position("NIFTY26NOVFUT", 65, 25_000.0, mode=PAPER, source="ENGINE")
 
     state = {"open": False}
@@ -3869,7 +4037,7 @@ def test_evaluate_now_closes_an_opposing_overnight_leg_without_reversing(
 
     feed = FakeFeed()
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine, "strategy_params", lambda: {})
     monkeypatch.setattr(engine.strategy, "evaluate", lambda c, p: verdict)
     eng._last_bar_at = "seed"
@@ -3881,15 +4049,15 @@ def test_evaluate_now_closes_an_opposing_overnight_leg_without_reversing(
     assert eng._overnight_pending is True
     assert client.orders == []
 
-    # 2. The 09:00 bar closes in-session: the wrong leg is closed, and no short
-    #    is opened on the state that was already in force overnight.
+    # 2. The 09:00 bar closes in-session: the wrong leg is closed and the short
+    #    opened, so the book agrees with the morning's signal.
     state["open"] = True
     feed.n = 2
     result = eng.evaluate_now()
 
-    assert result["action"] == "FLAT"
-    assert [o["transaction_type"] for o in client.orders] == ["SELL"]
-    assert db.get_open_positions(mode=PAPER) == []
+    assert result["action"] == "SELL"
+    assert [o["transaction_type"] for o in client.orders] == ["SELL", "SELL"]
+    assert db.get_open_positions(mode=PAPER)[0]["position_key"] == -1
 
 
 def test_evaluate_now_holds_the_position_when_the_morning_bar_agrees(
@@ -3930,7 +4098,7 @@ def test_evaluate_now_holds_the_position_when_the_morning_bar_agrees(
 
     feed = FakeFeed()
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine, "strategy_params", lambda: {})
     monkeypatch.setattr(engine.strategy, "evaluate", lambda c, p: verdict)
     eng._last_bar_at = "seed"
@@ -4019,7 +4187,7 @@ def test_evaluate_now_enters_when_the_signal_arrived_while_the_market_was_shut(
 
     feed = FakeFeed()
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine, "strategy_params", lambda: {})
     monkeypatch.setattr(engine.strategy, "evaluate", lambda c, p: next(verdicts))
     eng._last_bar_at = "seed"
@@ -4049,6 +4217,119 @@ def test_evaluate_now_enters_when_the_signal_arrived_while_the_market_was_shut(
     assert result["action"] == "BUY"
     assert [o["transaction_type"] for o in client.orders] == ["BUY"]
     assert db.get_open_positions(mode=PAPER)[0]["position_key"] == 1
+
+
+def test_a_premarket_book_latches_a_pre_open_signal_and_fills_it_at_the_open(
+    monkeypatch, tmp_path
+) -> None:
+    """The whole point of the opt-in: a pre-open transition becomes an order.
+
+    A book with ``premarket`` on sees the bars that close before 09:15. A
+    transition among them is latched while the exchange is shut - no order is
+    placed, because the order path still refuses to fill out of hours - and the
+    entry fires on the first bar that can trade. Without the opt-in the same bar
+    never reaches the strategy, so nothing is owed and the open is silent.
+    """
+    eng, manager, client = _overnight_env(monkeypatch, tmp_path)
+    _pin_signal_clock(monkeypatch, datetime(2026, 11, 17, 9, 15, tzinfo=IST))
+    # The engine's own clock too: the pre-market window is measured against it,
+    # so an unpinned clock would put the fixture's bars outside the window.
+    _pin_clock(monkeypatch, datetime(2026, 11, 17, 9, 15, tzinfo=IST))
+
+    state = {"open": False}
+    monkeypatch.setattr(
+        engine, "market_status",
+        lambda: {"is_open": state["open"], "reason": "Market open" if state["open"] else "Pre-market - opens 09:15 IST"},
+    )
+    bars = [
+        {"time": "2026-11-17T08:45:00+05:30", "open": 1, "high": 1, "low": 1, "close": 1},
+        {"time": "2026-11-17T09:00:00+05:30", "open": 1, "high": 1, "low": 1, "close": 1},
+    ]
+    verdicts = iter([
+        # The pre-open bar is the transition into BULL.
+        SimpleNamespace(signal=strategy.BULL, previous_signal=strategy.NO_SIGNAL,
+                        opposite=False, flat=False, fresh=True, detail="test",
+                        bars=100, conditions={}, values={}, close=25_000.0),
+        # The 09:00 bar closes at the open and still agrees.
+        SimpleNamespace(signal=strategy.BULL, previous_signal=strategy.BULL,
+                        opposite=False, flat=False, fresh=False, detail="test",
+                        bars=100, conditions={}, values={}, close=25_000.0),
+    ])
+
+    class FakeFeed:
+        seconds = 900
+
+        def __init__(self):
+            self.n = 0
+
+        def refresh_history(self):
+            return None
+
+        def candles(self):
+            return bars[: self.n]
+
+        def interval_candles(self, interval):
+            return bars[: self.n]
+
+    feed = FakeFeed()
+    monkeypatch.setattr(engine, "get_feed", lambda: feed)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
+    monkeypatch.setattr(engine, "strategy_params", lambda: {"premarket": True})
+    monkeypatch.setattr(engine.strategy, "evaluate", lambda c, p: next(verdicts))
+    # The source is built from the strategy config, which this fixture pins to a
+    # book without the opt-in. Set it where the config would have set it; the
+    # config-to-source wiring has its own test.
+    eng.run.source.premarket = True
+    eng._last_bar_at = "seed"
+    eng._last_signal = strategy.NO_SIGNAL
+
+    # 1. The pre-open bar: the signal is latched, but no order or exit is sent
+    #    while the futures venue is closed.
+    feed.n = 1
+    first = eng.evaluate_now()
+    assert first["action"] is None
+    assert client.orders == []
+    assert eng.run.pending_signal == strategy.BULL, "the pre-open signal must be owed"
+
+    # 2. The first bar that can trade: the owed entry fires.
+    state["open"] = True
+    feed.n = 2
+    result = eng.evaluate_now()
+
+    assert result["action"] == "BUY"
+    assert [o["transaction_type"] for o in client.orders] == ["BUY"]
+    assert db.get_open_positions(mode=PAPER)[0]["position_key"] == 1
+
+
+def test_premarket_signal_does_not_square_off_an_overnight_position(
+    monkeypatch, tmp_path
+) -> None:
+    eng, feed, client = _fresh_signal_env(
+        monkeypatch, tmp_path, [_verdict(strategy.BEAR, strategy.BULL)]
+    )
+    feed.n = 1
+    eng.run.params["premarket"] = True
+    db.open_position(
+        "NIFTY26NOVFUT",
+        65,
+        25_000.0,
+        mode=PAPER,
+        source="ENGINE",
+        strategy_id=eng.run.id,
+    )
+    monkeypatch.setattr(
+        engine,
+        "market_status",
+        lambda: {"is_open": False, "reason": "Pre-market"},
+    )
+    eng._last_bar_at = "seed"
+
+    result = eng.evaluate_now()
+
+    assert result["action"] is None
+    assert eng.run.state.overnight_pending is True
+    assert client.orders == []
+    assert len(db.get_open_positions(mode=PAPER, strategy_id=eng.run.id)) == 1
 
 
 def test_evaluate_now_does_not_re_enter_while_already_positioned(
@@ -4106,7 +4387,7 @@ def test_evaluate_now_does_not_re_enter_while_already_positioned(
 
     feed = FakeFeed()
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine, "strategy_params", lambda: {})
     monkeypatch.setattr(engine.strategy, "evaluate", lambda c, p: next(verdicts))
     eng._last_bar_at = "seed"
@@ -4159,7 +4440,7 @@ def _fresh_signal_env(monkeypatch, tmp_path, verdicts, bars=None):
 
     feed = FakeFeed()
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine, "strategy_params", lambda: {})
     monkeypatch.setattr(engine.strategy, "evaluate", lambda c, p: next(script))
     eng._last_bar_at = "seed"
@@ -4711,7 +4992,7 @@ def test_evaluate_now_holds_through_a_disagreeing_bar(
 
     feed = FakeFeed()
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine, "strategy_params", lambda: {})
     monkeypatch.setattr(engine.strategy, "evaluate", lambda c, p: verdict)
     eng._last_bar_at = "seed"
@@ -4731,12 +5012,12 @@ def test_evaluate_now_holds_through_a_disagreeing_bar(
 def test_strategy_exit_flat_restores_the_disagreeing_bar_exit(
     monkeypatch, tmp_path
 ) -> None:
-    """``STRATEGY_EXIT=flat`` must change the live rule, not just the backtest.
+    """A book configured as flat must close on disagreement.
 
-    The same bar that is held under the default ``flip`` closes the position when
-    the operator selects ``flat``. Without this the setting is a comment.
+    The same bar that is held under ``flip`` closes the position for this book.
     """
     eng, manager, client = _overnight_env(monkeypatch, tmp_path)
+    eng.run.params["exit"] = "flat"
     db.open_position("NIFTY26NOVFUT", 65, 25_000.0, mode=PAPER, source="ENGINE")
 
     monkeypatch.setattr(
@@ -4768,8 +5049,7 @@ def test_strategy_exit_flat_restores_the_disagreeing_bar_exit(
 
     feed = FakeFeed()
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
-    monkeypatch.setattr(engine, "strategy_params", lambda: {"exit": "flat"})
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine.strategy, "evaluate", lambda c, p: verdict)
     eng._last_bar_at = "seed"
     eng._last_signal = strategy.BULL
@@ -4832,7 +5112,7 @@ def test_a_run_of_opposite_bars_exits_only_once(monkeypatch, tmp_path) -> None:
 
     feed = FakeFeed()
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine, "strategy_params", lambda: {})
     monkeypatch.setattr(engine.strategy, "evaluate", lambda c, p: next(verdicts))
     eng._last_bar_at = "seed"
@@ -4894,7 +5174,7 @@ def test_evaluate_now_flips_a_paper_position_on_the_opposite_verdict(
 
     feed = FakeFeed()
     monkeypatch.setattr(engine, "get_feed", lambda: feed)
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
     monkeypatch.setattr(engine, "strategy_params", lambda: {})
     monkeypatch.setattr(engine.strategy, "evaluate", lambda c, p: next(verdicts))
     eng._last_bar_at = "seed"
@@ -5030,7 +5310,7 @@ def test_every_run_reports_its_own_state(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(
         engine, "market_status", lambda: {"is_open": True, "reason": "Market open"}
     )
-    monkeypatch.setattr(engine, "required_bars", lambda: 1)
+    monkeypatch.setattr(engine, "required_bars", lambda params=None: 1)
 
     bars = [
         {"time": "2026-11-18T10:15:00+05:30", "open": 1, "high": 2, "low": 1, "close": 2},
@@ -6710,11 +6990,45 @@ def test_watchdog_alerts_on_a_rejected_order(monkeypatch) -> None:
     alerts = wd.check(
         market_open=True,
         feed={"connected": True, "tick_age_seconds": 1},
-        engine={"last_result": {"ok": False, "action": "BUY", "reason": "margin short"}},
+        engine={
+            "last_action_at": db.iso(),
+            "last_result": {"ok": False, "action": "BUY", "reason": "margin short"},
+        },
     )
     kinds = [a.kind for a in alerts]
     assert "ORDER_REJECTED" in kinds
     assert any("margin short" in a.detail for a in alerts if a.kind == "ORDER_REJECTED")
+
+
+def test_watchdog_ignores_stale_and_deferred_order_failures() -> None:
+    import watchdog
+
+    wd = watchdog.Watchdog(webhook_url="", cooldown_seconds=0)
+    feed = {"connected": True, "tick_age_seconds": 1}
+    stale = wd.check(
+        market_open=True,
+        feed=feed,
+        engine={
+            "last_action_at": "2000-01-01T00:00:00+00:00",
+            "last_result": {"ok": False, "action": "BUY", "reason": "old failure"},
+        },
+    )
+    deferred = wd.check(
+        market_open=True,
+        feed=feed,
+        engine={
+            "last_action_at": db.iso(),
+            "last_result": {
+                "ok": False,
+                "deferred": True,
+                "action": "BUY",
+                "reason": "market closed",
+            },
+        },
+    )
+
+    assert not any(alert.kind == "ORDER_REJECTED" for alert in stale)
+    assert not any(alert.kind == "ORDER_REJECTED" for alert in deferred)
 
 
 def test_watchdog_alerts_on_an_expired_kite_token(monkeypatch) -> None:
@@ -8531,7 +8845,7 @@ def test_a_flat_exit_re_enters_on_the_next_confirmed_signal(monkeypatch, tmp_pat
         # 4. BULL confirms again -> a fresh transition, so re-entry.
         _verdict(strategy.BULL, strategy.NO_SIGNAL),
     ])
-    monkeypatch.setattr(engine, "strategy_params", lambda: {"exit": "flat"})
+
     eng.run.params = {"exit": "flat"}
 
     feed.n = 1
@@ -8569,7 +8883,6 @@ def test_a_flat_exit_does_not_reverse_on_the_exiting_bar(monkeypatch, tmp_path) 
         _verdict(strategy.BULL, strategy.NO_SIGNAL),
         _verdict(strategy.NO_SIGNAL, strategy.BULL),
     ])
-    monkeypatch.setattr(engine, "strategy_params", lambda: {"exit": "flat"})
     eng.run.params = {"exit": "flat"}
 
     feed.n = 1
@@ -9720,22 +10033,94 @@ def test_the_two_configured_strategies_are_gift_15m_and_nifty_60m(monkeypatch) -
     assert configs["nifty-60m"].interval == "60minute"
 
 
-def test_only_the_60m_book_carries_the_measured_filters(monkeypatch) -> None:
-    """The MA filter and the hold cap belong to the 60m book alone.
+def test_only_the_60m_book_carries_the_measured_ma_filter(monkeypatch) -> None:
+    """The MA filter belongs to the 60m book; both books default to no hold cap.
 
-    Both were measured on 60-minute bars. Applied to the 15-minute book they make
-    it worse (-Rs4,99,572 to -Rs6,87,941 over three years), because a 15-minute
-    bar ranges about 40 points against a fixed 7.36-point round-trip cost. Pinning
-    the split stops a future "apply it everywhere" from silently regressing the
-    book that has no edge to filter.
+    The MA filter was measured on 60-minute bars. Applied to the 15-minute book
+    it makes it worse (-Rs4,99,572 to -Rs6,87,941 over three years), because a
+    15-minute bar ranges about 40 points against a fixed 7.36-point round-trip
+    cost. Pinning the split stops a future "apply it everywhere" from silently
+    regressing the book that has no edge to filter.
     """
     configs = {c.id: c for c in config.strategy_configs()}
 
     assert configs["nifty-60m"].filter_ma == 100
-    assert configs["nifty-60m"].max_hold == 20
+    assert configs["nifty-60m"].max_hold == 0
 
     assert configs["gift-15m"].filter_ma == 0
     assert configs["gift-15m"].max_hold == 0
+
+
+def test_premarket_signals_are_off_unless_a_book_asks_for_them(monkeypatch) -> None:
+    """The pre-open bars are a per-book opt-in, not a global switch.
+
+    The session gate is what keeps a signal formed while the futures leg cannot
+    trade out of the book. Turning it off for one book must not turn it off for
+    the other, and an environment that says nothing must keep the measured
+    behaviour.
+    """
+    configs = {c.id: c for c in config.strategy_configs()}
+    assert configs["gift-15m"].premarket is False
+    assert configs["nifty-60m"].premarket is False
+
+    monkeypatch.setenv("STRATEGY_1_PREMARKET", "1")
+    configs = {c.id: c for c in config.strategy_configs()}
+    assert configs["gift-15m"].premarket is True
+    assert configs["nifty-60m"].premarket is False
+    # It reaches the params the engine resolves, or the engine cannot see it.
+    assert configs["gift-15m"].strategy_params()["premarket"] is True
+
+
+def test_premarket_bars_are_the_ones_that_close_before_the_open() -> None:
+    """The pre-open set is disjoint from the session set, and excludes overnight.
+
+    The 09:00 15-minute bar closes exactly at 09:15, so it is the first
+    *in-session* bar and must not appear in both sets - a bar in both would be
+    evaluated twice and could latch a transition twice.
+    """
+    from bar_source import premarket_bars, session_bars
+
+    series = [
+        {"time": "2026-12-01 03:00:00"},   # overnight, not pre-market
+        {"time": "2026-12-01 08:15:00"},
+        {"time": "2026-12-01 08:45:00"},
+        {"time": "2026-12-01 09:00:00"},   # closes at 09:15 - in session
+        {"time": "2026-12-01 09:15:00"},
+    ]
+    pre = [c["time"] for c in premarket_bars(series, 900)]
+    sess = [c["time"] for c in session_bars(series, 900)]
+
+    assert pre == ["2026-12-01 08:15:00", "2026-12-01 08:45:00"]
+    assert sess == ["2026-12-01 09:00:00", "2026-12-01 09:15:00"]
+    assert not set(pre) & set(sess), "a bar in both sets would be evaluated twice"
+
+
+def test_a_premarket_book_sees_the_pre_open_bars_and_a_normal_book_does_not() -> None:
+    """The source is where the gate lives, so the switch has to reach it."""
+    from bar_source import GiftBarSource
+
+    series = [
+        {"time": "2026-12-01 08:45:00", "open": 1, "high": 1, "low": 1, "close": 1},
+        {"time": "2026-12-01 09:00:00", "open": 1, "high": 1, "low": 1, "close": 1},
+    ]
+
+    class Feed:
+        seconds = 900
+
+        def interval_candles(self, interval):
+            return series
+
+        def candles(self):
+            return series
+
+    gated = GiftBarSource(Feed(), interval="15minute")
+    open_book = GiftBarSource(Feed(), interval="15minute", premarket=True)
+
+    assert [c["time"] for c in gated.candles()] == ["2026-12-01 09:00:00"]
+    # Chronological, with the pre-open bar ahead of the session one.
+    assert [c["time"] for c in open_book.candles()] == [
+        "2026-12-01 08:45:00", "2026-12-01 09:00:00",
+    ]
 
 
 def test_the_hold_cap_can_be_overridden_per_deployment(monkeypatch) -> None:
@@ -9758,7 +10143,7 @@ def test_the_hold_cap_reaches_the_strategy_params(monkeypatch) -> None:
     """
     configs = {c.id: c for c in config.strategy_configs()}
 
-    assert configs["nifty-60m"].strategy_params()["max_hold"] == 20
+    assert configs["nifty-60m"].strategy_params()["max_hold"] == 0
     assert configs["gift-15m"].strategy_params()["max_hold"] == 0
 
 
@@ -9770,7 +10155,6 @@ def test_bars_held_counts_from_the_position_not_the_process() -> None:
     and do nothing.
     """
     from engine import StrategyEngine
-    from kite_client import IST
 
     engine = StrategyEngine.__new__(StrategyEngine)
 
@@ -9788,8 +10172,17 @@ def test_bars_held_counts_from_the_position_not_the_process() -> None:
         )
 
     assert held("2026-11-27 09:15:00", "2026-11-27 09:15:00") == 0
-    assert held("2026-11-27 09:15:00", "2026-11-27 19:15:00") == 10
-    assert held("2026-11-27 09:15:00", "2026-11-28 05:15:00") == 20
+    assert held("2026-11-27 09:15:00", "2026-11-27 10:15:00") == 1
+    # 09:15..15:15 is the whole of a 60-minute session: seven printed bars.
+    assert held("2026-11-27 09:15:00", "2026-11-27 15:15:00") == 6
+    # A bar after the close does not exist, so the count stops at the close
+    # rather than at the timestamp.
+    assert held("2026-11-27 09:15:00", "2026-11-27 19:15:00") == 6
+    # Overnight is not bars; the next session adds its own seven.
+    assert held("2026-11-26 09:15:00", "2026-11-27 09:15:00") == 7
+    assert held("2026-11-26 09:15:00", "2026-11-27 15:15:00") == 13
+    # Nor is the weekend: 26-27 Nov plus the 30th's opening bar.
+    assert held("2026-11-26 09:15:00", "2026-11-30 09:15:00") == 14
 
     # An unreadable entry time must not read as "expired" - that would close a
     # trade on a bad timestamp.
@@ -9798,6 +10191,111 @@ def test_bars_held_counts_from_the_position_not_the_process() -> None:
     assert engine._bars_held(
         [{"entry_time": "2026-11-27 09:15:00"}], type("V", (), {"signal_candle": None})(), Run()
     ) is None
+
+
+def test_the_hold_cap_counts_trading_bars_not_elapsed_hours() -> None:
+    """The reported case: an overnight hold must not consume the whole cap.
+
+    A 60m SELL was opened at 10:15:09 on 30 Nov 2026 and squared off on the first
+    bar of 1 December as ``MAX_HOLD`` - six real bars into a 20-bar cap. The
+    count was elapsed seconds divided by the interval, so it read 22.99 bars: one
+    night is 18 shut hours, which that arithmetic spends as 18 bars that the
+    exchange never printed.
+    """
+    from engine import StrategyEngine
+
+    engine = StrategyEngine.__new__(StrategyEngine)
+
+    class Source:
+        seconds = 3600
+
+    class Run:
+        source = Source()
+
+    def held(entry: str, bar: str, seconds: int = 3600) -> int | None:
+        run = type("Run", (), {"source": type("Source", (), {"seconds": seconds})()})
+        return engine._bars_held(
+            [{"entry_time": entry}],
+            type("V", (), {"signal_candle": {"time": bar}})(),
+            run(),
+        )
+
+    # 30 Nov 10:15 entry through 1 Dec 09:15: the 10:15 bar it opened inside,
+    # 11:15, 12:15, 13:15, 14:15, 15:15, then the 09:15 - six bars, well under
+    # the cap. Elapsed-time arithmetic said 22.
+    assert held("2026-11-30T10:15:09+05:30", "2026-12-01 09:15:00") == 6
+    assert held("2026-11-30T10:15:09+05:30", "2026-12-01 15:15:00") == 12
+
+    # Twenty 60-minute bars is three sessions: the cap must not fire until the
+    # third morning, and must fire then.
+    assert held("2026-11-30T10:15:09+05:30", "2026-12-02 10:15:00") == 14
+    assert held("2026-11-30T10:15:09+05:30", "2026-12-02 15:15:00") == 19
+    assert held("2026-11-30T10:15:09+05:30", "2026-12-03 09:15:00") == 20
+
+    # 15-minute bars get the same treatment: 25 printed bars in a session, not
+    # the 96 quarter-hours the clock spans.
+    assert held("2026-11-30T09:00:00+05:30", "2026-11-30 15:15:00", 900) == 25
+    assert held("2026-11-30T09:00:00+05:30", "2026-12-01 09:00:00", 900) == 25
+
+
+def test_the_hold_cap_matches_the_series_index_exactly() -> None:
+    """Given the bars, the count must be the index difference - no drift.
+
+    The calendar can only describe a normal weekday session, and the series is
+    not only that. The check that caught this: over the real 60m NIFTY series and
+    the real 15m GIFT series, every one of the 44,253 and 66,430 bar pairs must
+    agree with ``j - i``. A generated grid was off by one or two for pairs that
+    spanned the 8 Nov Muhurat session or the GIFT feed's 09:00 bar.
+    """
+    from datetime import datetime
+
+    from bar_source import trading_bars_between
+
+    # A day of 60m bars, plus the two-bar Muhurat session the grid cannot know.
+    series = [
+        "2026-11-06 09:15:00", "2026-11-06 10:15:00",
+        "2026-11-08 18:15:00", "2026-11-08 19:15:00",
+        "2026-11-09 09:15:00", "2026-11-09 10:15:00",
+    ]
+    bars = [datetime.fromisoformat(t) for t in series]
+    for i in range(len(bars)):
+        for j in range(i, len(bars)):
+            assert trading_bars_between(bars[i], bars[j], 3600, series) == j - i, (
+                f"{series[i]} -> {series[j]} must be {j - i} bars"
+            )
+
+    # The GIFT feed's 09:00 bar buckets to 08:15 on a 09:15-anchored grid, so a
+    # formula cannot place it; the series can.
+    fifteens = ["2026-11-27 09:00:00", "2026-11-27 09:15:00", "2026-11-27 09:30:00"]
+    bars15 = [datetime.fromisoformat(t) for t in fifteens]
+    assert trading_bars_between(bars15[0], bars15[2], 900, fifteens) == 2
+    assert trading_bars_between(bars15[1], bars15[2], 900, fifteens) == 1
+
+
+def test_a_trading_holiday_is_not_a_hold() -> None:
+    """24 Nov 2026 is a trading holiday, so it contributes no bars."""
+    from engine import StrategyEngine
+
+    engine = StrategyEngine.__new__(StrategyEngine)
+
+    class Source:
+        seconds = 3600
+
+    class Run:
+        source = Source()
+
+    def held(entry: str, bar: str) -> int:
+        return engine._bars_held(
+            [{"entry_time": entry}],
+            type("V", (), {"signal_candle": {"time": bar}})(),
+            Run(),
+        )
+
+    # The 23rd and the 25th are sessions; the 24th between them is not, so the
+    # 25th opens one session after the 23rd closed rather than two.
+    assert held("2026-11-23 09:15:00", "2026-11-23 15:15:00") == 6
+    assert held("2026-11-23 09:15:00", "2026-11-25 09:15:00") == 7
+    assert held("2026-11-23 09:15:00", "2026-11-25 15:15:00") == 13
 
 
 def test_the_hold_cap_closes_a_position_that_has_run_too_long(monkeypatch, tmp_path) -> None:
@@ -9850,7 +10348,7 @@ def test_the_hold_cap_closes_a_position_that_has_run_too_long(monkeypatch, tmp_p
     verdict = type("V", (), {
         "signal": "BULL",
         "previous_signal": "BULL",
-        "signal_candle": {"time": "2026-11-28 05:15:00"},
+        "signal_candle": {"time": "2026-12-01 15:15:00"},
     })()
 
     report = engine.exit_on_signal(verdict, Run(), {"exit": "flip", "max_hold": 20})

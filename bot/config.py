@@ -220,11 +220,8 @@ class Settings:
     strategy_psar_start: float = _env_float("STRATEGY_PSAR_START", 0.02)
     strategy_psar_increment: float = _env_float("STRATEGY_PSAR_INCREMENT", 0.02)
     strategy_psar_maximum: float = _env_float("STRATEGY_PSAR_MAXIMUM", 0.2)
-    # Exit rule. ``flip`` holds a position through a NO_SIGNAL bar and closes it
-    # when the pair turns the other way; ``flat`` closes on the first
-    # disagreement. ``flip`` is the default because on 3 years of real bars
-    # (scripts/backtest.py) it has the higher payoff ratio, and both are sharper
-    # net of the 14.85 points per round trip than every other exit tested.
+    # Legacy fallback exit rule. The built-in strategy books set their own exit
+    # rules in DEFAULT_STRATEGIES and must not be overridden by this setting.
     strategy_exit: str = _env("STRATEGY_EXIT", "flip").strip().lower()
     # Which ledger book this process trades. Two strategies trading the same
     # front-month contract are separated by this id, not by their symbol, so it
@@ -284,10 +281,11 @@ def set_execution_mode(mode: str) -> str:
 
 
 def strategy_params() -> dict[str, Any]:
-    """Indicator parameters for :mod:`strategy`, sourced from the environment.
+    """Shared indicator parameters and the legacy fallback exit rule.
 
     Only the PSAR inputs are configurable: the SuperTrend instance is fixed at
     14×3, because a second one would reintroduce the vote this strategy dropped.
+    The exit value is used only if no configured strategy books can be built.
     """
     return {
         "psar_start": settings.strategy_psar_start,
@@ -419,6 +417,24 @@ class StrategyConfig:
     # gross per trade rises from +12.88 to +26.78 points, which more than pays
     # for the extra round trips.
     max_hold: int = 0
+    # Whether a signal that forms *before* the open is allowed to fire at 09:15.
+    #
+    # Off by default, and deliberately so. The signal series is normally gated to
+    # bars that overlap the NSE session, because a bar that closes while the
+    # futures leg cannot trade can only produce an entry that has to wait - and
+    # by the open the market has usually moved past the level the signal was
+    # taken at. Measured over three years of 60-minute GIFT bars, half of all
+    # fresh signals fired out of session and the median drift between the signal
+    # bar's close and the first in-session fill was 60 points, against a 50-point
+    # stop on the 15-minute book.
+    #
+    # Turning it on is a real choice to trade that drift: the pre-market bars
+    # reach the strategy, a transition among them is latched, and the entry is
+    # placed on the first bar that can fill it. The latch is what makes it safe
+    # to leave on overnight - it is cleared once the entry is on the ledger, and
+    # it is only ever honoured while the direction still agrees with the newest
+    # bar.
+    premarket: bool = False
     # Whether this book places real orders once the bot is switched to LIVE.
     #
     # A per-run switch rather than a global one, because the two books are not
@@ -444,6 +460,7 @@ class StrategyConfig:
             "filter_adx": self.filter_adx,
             "filter_ma": self.filter_ma,
             "max_hold": self.max_hold,
+            "premarket": self.premarket,
             "live": self.live,
         }
 
@@ -459,6 +476,10 @@ class StrategyConfig:
             "filter_adx": self.filter_adx,
             "filter_ma": self.filter_ma,
             "max_hold": self.max_hold,
+            # Not read by ``strategy.evaluate``; carried here so the engine can
+            # see it on the params it already resolves per book, rather than
+            # re-reading the config and disagreeing with the verdict.
+            "premarket": self.premarket,
         }
 
 
@@ -532,10 +553,9 @@ DEFAULT_STRATEGIES: tuple[dict[str, Any], ...] = (
         # why the win rate *falls* while gross per trade rises - fewer, better
         # trades rather than more, worse ones.
         "filter_ma": 100,
-        # Close after 20 bars and wait for the next fresh signal. See the
-        # ``max_hold`` field for why a time exit works where a price stop does
-        # not, and why this is the largest single contributor.
-        "max_hold": 20,
+        # No time-based exit by default; hold through NO_SIGNAL until the
+        # opposite signal. Operators can opt in with STRATEGY_2_MAX_HOLD.
+        "max_hold": 0,
     },
 )
 
@@ -569,6 +589,7 @@ def _default_strategy(spec: dict[str, Any]) -> StrategyConfig:
         # can still override either knob per deployment.
         filter_ma=_env_int(prefix + "FILTER_MA", spec.get("filter_ma", 0)),
         max_hold=_env_int(prefix + "MAX_HOLD", spec.get("max_hold", 0)),
+        premarket=_env_bool(prefix + "PREMARKET", spec.get("premarket", False)),
         live=_env_bool(prefix + "LIVE", False),
     )
 
@@ -591,7 +612,9 @@ def build_bar_source_for(cfg: StrategyConfig, *, gift_feed: Any = None) -> Any:
         # Pass the configured interval through: the feed builds it from the same
         # ticks as its own series. Dropping it here is what made
         # STRATEGY_<n>_INTERVAL silently do nothing for a GIFT book.
-        return GiftBarSource(gift_feed, interval=cfg.interval)
+        return GiftBarSource(
+            gift_feed, interval=cfg.interval, premarket=cfg.premarket
+        )
     if cfg.source in {"nifty", "nifty50", "nse:nifty 50"}:
         return NiftyBarSource(cfg.interval)
     raise ValueError(f"Unknown source {cfg.source!r} for strategy {cfg.id!r}")

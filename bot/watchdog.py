@@ -24,6 +24,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Callable, Optional
 
 from config import settings
@@ -47,6 +48,10 @@ ALERT_COOLDOWN_SECONDS = 900.0
 # Consecutive failing checks before alerting, so a single slow poll does not
 # page anyone.
 FAILURES_BEFORE_ALERT = 3
+
+# Order failures are events, not persistent health states. Do not keep paging
+# from a last_result that belongs to an old bar or a completed reconciliation.
+ORDER_RESULT_FRESH_SECONDS = 180.0
 
 
 @dataclass
@@ -336,7 +341,22 @@ class Watchdog:
         # not. Nothing else surfaces this: the strategy looks healthy, the feed
         # is fine, and the book simply stays flat through a signal.
         last = engine.get("last_result") or {}
-        if isinstance(last, dict) and last.get("ok") is False:
+        last_action_at = engine.get("last_action_at")
+        recent_order_result = False
+        if isinstance(last_action_at, str):
+            try:
+                action_at = datetime.fromisoformat(last_action_at)
+            except ValueError:
+                action_at = None
+            if action_at is not None and action_at.tzinfo is not None:
+                age = (datetime.now(action_at.tzinfo) - action_at).total_seconds()
+                recent_order_result = -30.0 <= age <= ORDER_RESULT_FRESH_SECONDS
+        if (
+            isinstance(last, dict)
+            and last.get("ok") is False
+            and not last.get("deferred")
+            and recent_order_result
+        ):
             reason = str(last.get("reason") or "no reason given")
             alerts.append(
                 _alert(
@@ -518,13 +538,13 @@ class Watchdog:
 
     # -- loop ------------------------------------------------------------
     def _supervise_feed(self, feed: dict[str, Any], market_open: bool) -> Optional[str]:
-        """Restart the tick feed when it is dead, not merely reconnecting.
+        """Restart a tick feed that did not recover within its connection grace.
 
-        The SDK's own ``reconnect=True`` covers a dropped websocket. It does not
-        cover the two failures that leave the process healthy and the bot blind:
-        the reactor thread dying, and the ticker never starting at all. In both
-        cases ``running`` is False while the process is up, and nothing else in
-        the bot will ever bring it back.
+        A disconnected socket may be undergoing the SDK's automatic reconnect.
+        ``starting`` represents that bounded grace period, not the reactor's
+        lifetime: the reactor can remain alive for days after the socket dies.
+        Once the grace expires, restarting the feed is safe to try and gives the
+        existing strategy sources the replacement singleton.
 
         Bounded on purpose. A feed that cannot start is usually a bad token or a
         network outage, and restarting it every 30 seconds would flood the log
@@ -537,7 +557,7 @@ class Watchdog:
         if not market_open:
             # Out of hours the feed is idle by design; a restart would be noise.
             return None
-        if feed.get("running"):
+        if feed.get("connected") or feed.get("starting"):
             return None
         now = time.time()
         if now - self._last_feed_restart < self.feed_restart_cooldown:

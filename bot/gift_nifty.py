@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Optional
@@ -63,6 +64,7 @@ HISTORY_RETRY_BASE_SECONDS = 30.0
 HISTORY_RETRY_MAX_SECONDS = 300.0
 # How much history to request, so recursive indicators are fully converged.
 HISTORY_LOOKBACK_DAYS = 5
+FEED_CONNECT_GRACE_SECONDS = 60.0
 
 
 def _merge_forming(
@@ -333,6 +335,7 @@ class GiftNiftyFeed:
         self._stop = threading.Event()
         self.token: Optional[int] = None
         self.connected = False
+        self._connection_pending_since: Optional[float] = None
         self.last_tick_at: Optional[datetime] = None
         self.last_price: Optional[float] = None
         self.tick_count = 0
@@ -842,6 +845,7 @@ class GiftNiftyFeed:
         """
         log.info("GIFT Nifty ticker connected; subscribing token %s", self.token)
         self.connected = False
+        self._connection_pending_since = None
         if self.token is None:
             self.error = "connected without a resolved instrument token"
             log.error("%s", self.error)
@@ -865,6 +869,8 @@ class GiftNiftyFeed:
 
     def _handle_close(self, _ws: Any, code: Any, reason: Any) -> None:
         self.connected = False
+        if self._connection_pending_since is None:
+            self._connection_pending_since = time.monotonic()
         with self._lock:
             self._builder.mark_outage()
         self.error = f"websocket closed ({code}): {reason}"
@@ -872,6 +878,8 @@ class GiftNiftyFeed:
 
     def _handle_error(self, _ws: Any, code: Any, reason: Any) -> None:
         self.connected = False
+        if self._connection_pending_since is None:
+            self._connection_pending_since = time.monotonic()
         self.error = f"{code}: {reason}"
         log.error("GIFT Nifty ticker error %s: %s", code, reason)
 
@@ -935,6 +943,7 @@ class GiftNiftyFeed:
             return False
         self.error = None
         self.connected = False
+        self._connection_pending_since = time.monotonic()
         if self.token is None and self.resolve_token() is None:
             # Fall back to the known index token so a dump outage is not fatal.
             self.token = GIFT_FALLBACK_TOKEN
@@ -943,6 +952,7 @@ class GiftNiftyFeed:
         try:
             from kiteconnect import KiteTicker
         except Exception as exc:  # pragma: no cover
+            self._connection_pending_since = None
             self.error = f"kiteconnect ticker unavailable: {exc}"
             return False
 
@@ -978,6 +988,7 @@ class GiftNiftyFeed:
                 except Exception as exc:  # pragma: no cover - network
                     self.error = f"ticker thread died: {exc}"
                     self.connected = False
+                    self._connection_pending_since = None
                     log.exception("GIFT Nifty ticker thread died")
 
             self._thread = threading.Thread(target=_run, name="gift-ticks", daemon=True)
@@ -986,6 +997,7 @@ class GiftNiftyFeed:
             self._ticker = None
             self._thread = None
             self.connected = False
+            self._connection_pending_since = None
             self.error = f"could not start GIFT Nifty ticker: {exc}"
             log.exception("Could not start GIFT Nifty ticker")
             return False
@@ -1012,6 +1024,7 @@ class GiftNiftyFeed:
         if self._thread is not None:
             self._thread.join(timeout=timeout)
         self.connected = False
+        self._connection_pending_since = None
         log.info("GIFT Nifty feed stopped")
 
     def _ticker_running(self) -> bool:
@@ -1143,9 +1156,16 @@ class GiftNiftyFeed:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            now = datetime.now(IST)
+            running = self._ticker_running()
             age = (
-                (datetime.now(IST) - self.last_tick_at).total_seconds()
+                (now - self.last_tick_at).total_seconds()
                 if self.last_tick_at
+                else None
+            )
+            pending_age = (
+                time.monotonic() - self._connection_pending_since
+                if self._connection_pending_since is not None
                 else None
             )
             latest_candle = None
@@ -1163,8 +1183,13 @@ class GiftNiftyFeed:
                 # the feed is perfectly healthy. Reporting that as "not running"
                 # made the dashboard show a stale "Reconnecting…" state for a
                 # feed that was ticking fine. See _ticker_running().
-                "running": self._ticker_running(),
-                "starting": self._ticker_running() and not self.connected,
+                "running": running,
+                "starting": bool(
+                    running
+                    and not self.connected
+                    and pending_age is not None
+                    and pending_age <= FEED_CONNECT_GRACE_SECONDS
+                ),
                 "interval": self.interval,
                 "interval_seconds": self.seconds,
                 "volume_basis": VOLUME_BASIS,

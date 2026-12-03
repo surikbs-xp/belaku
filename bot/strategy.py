@@ -248,15 +248,19 @@ class StrategyVerdict:
     def confirmed(self) -> bool:
         return self.signal in {BULL, BEAR}
 
-    def exits(self, exit_rule: str = EXIT_FLIP) -> bool:
+    def exits(self, exit_rule: str = EXIT_FLIP, position: int = 0) -> bool:
         """True when this bar closes a position under ``exit_rule``.
 
         The two rules are kept side by side because the backtest compares them on
         the same series, and because a live book must be explicit about which one
         it is running. ``flip`` holds through ``NO_SIGNAL`` and exits on a
         reversal; ``flat`` exits on the first disagreement.
+
+        ``position`` is the signed quantity on the book, so ``flip`` can be
+        decided against what is actually open rather than against the previous
+        bar. See :func:`exits`.
         """
-        return exits(self, exit_rule)
+        return exits(self, exit_rule, position)
 
     @property
     def fresh(self) -> bool:
@@ -332,16 +336,32 @@ def _series(candles: Iterable[Any], key: str) -> list[float]:
     return out
 
 
-def exits(verdict: Any, exit_rule: str = EXIT_FLIP) -> bool:
+def exits(verdict: Any, exit_rule: str = EXIT_FLIP, position: int = 0) -> bool:
     """Whether ``verdict`` closes an open position under ``exit_rule``.
 
     Module-level so the engine can apply the rule to any verdict-shaped object,
-    including the stand-ins tests use. ``flip`` reads :attr:`StrategyVerdict.opposite`
-    and ``flat`` reads :attr:`StrategyVerdict.flat`; an unknown rule is treated as
-    ``flip``, the shipped default.
+    including the stand-ins tests use. ``flat`` reads :attr:`StrategyVerdict.flat`;
+    an unknown rule is treated as ``flip``, the shipped default.
+
+    ``flip`` is decided against the **position**, not against the previous bar.
+    ``position`` is the signed quantity on the book - positive long, negative
+    short, zero for none - and the exit fires when the verdict names the other
+    direction. That is the reference rule (``pos == 1 and sig == -1``) and the
+    backtest's, and it is not the same thing as :attr:`StrategyVerdict.opposite`:
+    ``opposite`` requires the *previous bar* to have been directional, so a
+    position held through a ``NO_SIGNAL`` bar would never exit when the pair
+    finally turned against it. Measured on 278 real 60m bars, that stranded one
+    short across a full reversal.
+
+    ``position`` defaults to 0, which falls back to :attr:`StrategyVerdict.opposite`
+    for callers that do not know the book - the dashboard, and the tests that
+    assert on a verdict in isolation.
     """
     if (exit_rule or EXIT_FLIP).strip().lower() == EXIT_FLAT:
         return bool(getattr(verdict, "flat", False))
+    if position:
+        signal = getattr(verdict, "signal", NO_SIGNAL)
+        return (position > 0 and signal == BEAR) or (position < 0 and signal == BULL)
     return bool(getattr(verdict, "opposite", False))
 
 
@@ -397,6 +417,7 @@ def _entry_gate(
     lows: Sequence[float],
     cfg: dict[str, Any],
     last: int,
+    direction: int = 0,
 ) -> dict[str, Any]:
     """Whether the optional entry filters allow a trade on this bar.
 
@@ -437,10 +458,33 @@ def _entry_gate(
         window = pd.Series(closes[last + 1 - ma_window: last + 1])
         ma_val = float(window.mean())
         out["ma"] = round(ma_val, 4)
-        if not closes[last] > ma_val:
+        # The gate is *directional*: it keeps price on the trend's own side of the
+        # mean, so a long needs close > MA and a short needs close <= MA. Testing
+        # only "close > MA" - which is what this did - blocked every short taken
+        # below the mean, i.e. every short that was already with the trend. That
+        # is the opposite of the filter's purpose and it disagreed with both the
+        # Pine reference and the documented intent ("no longs below the 100-bar
+        # mean, no shorts above it").
+        #
+        # The two tests partition the space, so exactly one side is ever blocked
+        # and the gate can never abstain. ``direction`` is +1 for a long, -1 for a
+        # short, and 0 when the bar carried no directional signal - in which case
+        # there is nothing to gate.
+        #
+        # It is the *signal's* direction, not the SuperTrend's. SuperTrend's own
+        # convention is negative-is-bullish, so passing that through here inverted
+        # the gate: it blocked longs above the mean and admitted shorts above it,
+        # which is exactly backwards.
+        if direction > 0 and not closes[last] > ma_val:
             out.update(
                 passed=False,
-                reason=f"close {closes[last]:.2f} <= MA{ma_window} {ma_val:.2f}",
+                reason=f"long close {closes[last]:.2f} <= MA{ma_window} {ma_val:.2f}",
+            )
+            return out
+        if direction < 0 and not closes[last] <= ma_val:
+            out.update(
+                passed=False,
+                reason=f"short close {closes[last]:.2f} > MA{ma_window} {ma_val:.2f}",
             )
             return out
 
@@ -475,7 +519,7 @@ def evaluate(
     closes = _series(candles, "close")
     n = len(closes)
 
-    need = required_bars()
+    need = required_bars(cfg)
     if n < need:
         raise InsufficientData(f"need {need} closed candles, got {n}")
 
@@ -524,14 +568,24 @@ def evaluate(
     # never invent one, so a filtered bar is indistinguishable from a bar where
     # the two rules disagreed - which is exactly what the exit rule already
     # understands. That is what keeps a filter from stranding an open position.
-    gate = _entry_gate(closes, highs, lows, cfg, last)
+    # The gate is told the *signal's* direction, not SuperTrend's: the two use
+    # opposite conventions (SuperTrend is negative-is-bullish) and mixing them
+    # inverts the filter.
+    gate_direction = 1 if signal == BULL else (-1 if signal == BEAR else 0)
+    gate = _entry_gate(closes, highs, lows, cfg, last, gate_direction)
     if signal != NO_SIGNAL and not gate["passed"]:
         signal = NO_SIGNAL
 
-    # The bar before, read by the same rule. Only its *direction* is needed, so a
-    # bar whose indicators were not yet warm simply cannot have carried a signal -
-    # NO_SIGNAL is the right answer there rather than an error, and it makes the
-    # first directional bar of a series count as a transition.
+    # The bar before, read by the same rule *and the same gate*. The gate has to
+    # be applied here too: the reference filters the whole signal series and then
+    # reads ``sig[1]``, so a bar the filter suppressed is NO_SIGNAL for the
+    # purpose of spotting a transition. Reading the raw classification instead
+    # made a filtered bar look like a live direction, which suppressed the
+    # re-entry on the bar after it and, under the ``flat`` rule, hid the exit.
+    #
+    # A bar whose indicators were not yet warm simply cannot have carried a
+    # signal - NO_SIGNAL is the right answer there rather than an error, and it
+    # makes the first directional bar of a series count as a transition.
     prev_signal = NO_SIGNAL
     if last >= 1:
         prev_direction = st_direction[last - 1]
@@ -539,6 +593,13 @@ def evaluate(
         prev_st = st_line[last - 1]
         if prev_direction != 0 and prev_psar is not None and prev_st is not None:
             prev_signal, _, _ = _classify(closes[last - 1], prev_psar, prev_direction)
+            if prev_signal != NO_SIGNAL:
+                prev_gate_direction = 1 if prev_signal == BULL else -1
+                prev_gate = _entry_gate(
+                    closes, highs, lows, cfg, last - 1, prev_gate_direction
+                )
+                if not prev_gate["passed"]:
+                    prev_signal = NO_SIGNAL
 
     # The confirmation is a 2-of-2 vote across the two independent rules - the
     # SuperTrend direction and the PSAR price-position check - and both must

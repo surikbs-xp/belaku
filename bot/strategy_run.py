@@ -301,7 +301,7 @@ class StrategyRun:
         ``self.last_verdict`` for the dashboard and for the exit rule.
         """
         candles = self.source.candles()
-        needed = strategy.required_bars()
+        needed = strategy.required_bars(self.params)
         self.state.warmup_needed = needed
         self.state.warmup_have = len(candles)
         self.state.bars = len(candles)

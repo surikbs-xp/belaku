@@ -23,13 +23,15 @@ manager decide what to do with them.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import logging
 import threading
-from datetime import datetime, time as datetime_time, timedelta
-from typing import Any, Optional, Protocol, runtime_checkable
+from datetime import date, datetime, time as datetime_time, timedelta
+from typing import Any, Optional, Protocol, Sequence, runtime_checkable
 
 import database as db
 import kite_client
+import market_calendar
 from config import settings
 from gift_nifty import HISTORY_REFRESH_SECONDS, bucket_start, interval_to_seconds
 
@@ -50,6 +52,10 @@ HISTORY_BARS = 400
 # disagree about when the exchange is open.
 SESSION_OPEN = datetime_time(*kite_client.MARKET_OPEN)
 SESSION_CLOSE = datetime_time(*kite_client.MARKET_CLOSE)
+
+# How far before the open a bar may close and still count as pre-market. See
+# :func:`premarket_bars` for why this is bounded rather than open-ended.
+PREMARKET_WINDOW_SECONDS = 3600
 
 
 def bar_in_session(bar_at: Any, seconds: int) -> bool:
@@ -95,6 +101,155 @@ def bar_in_session(bar_at: Any, seconds: int) -> bool:
 def session_bars(candles: list[dict[str, Any]], seconds: int) -> list[dict[str, Any]]:
     """``candles`` restricted to the bars that overlap the NSE session."""
     return [c for c in candles if bar_in_session(c.get("time"), seconds)]
+
+
+def premarket_bars(
+    candles: list[dict[str, Any]], seconds: int
+) -> list[dict[str, Any]]:
+    """``candles`` restricted to the bars that close *before* the session opens.
+
+    The complement of :func:`bar_in_session` on the pre-open side, and the series
+    a book with ``STRATEGY_<n>_PREMARKET`` on reads. A bar qualifies when it
+    closes at or before 09:15, so the 08:45 15-minute bar (closing 09:00) and the
+    08:15 60-minute bar (closing 09:15) both count, while the 09:00 15-minute bar
+    - which closes exactly at the open - does not: that one is already the first
+    in-session bar and belongs to the ordinary series.
+
+    The window is the hour before the open, not "any time before it". GIFT
+    quotes ~20 hours a day, so an unbounded test would admit the whole of the
+    previous evening and the small hours: a signal formed at 03:15 is not a
+    pre-market signal, it is a six-hour-old one, and filling it at 09:15 is
+    exactly the drift the session gate exists to prevent. One hour is long enough
+    to hold the bars that lead into the open and short enough that the entry is
+    still the level the signal was taken at.
+    """
+    window_start = (
+        datetime.combine(datetime.now(kite_client.IST).date(), SESSION_OPEN)
+        - timedelta(seconds=PREMARKET_WINDOW_SECONDS)
+    ).time()
+    kept: list[dict[str, Any]] = []
+    for candle in candles:
+        try:
+            opened = datetime.fromisoformat(str(candle.get("time")))
+        except (TypeError, ValueError):
+            continue
+        closed = opened + timedelta(seconds=seconds)
+        if opened.date() != closed.date():
+            continue
+        # Strictly before the open: the 09:00 15-minute bar closes *at* 09:15 and
+        # is therefore the first in-session bar, not a pre-market one.
+        if window_start < closed.time() < SESSION_OPEN:
+            kept.append(candle)
+    return kept
+
+
+def is_trading_day(day: date) -> bool:
+    """Whether the exchange trades on ``day``: a weekday that is not a holiday."""
+    if day.weekday() >= 5:
+        return False
+    return not market_calendar.is_trading_holiday(day)
+
+
+def _coerce(value: Any) -> Optional[datetime]:
+    """A bar time as an IST-aware datetime, or None if it cannot be read."""
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        try:
+            moment = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=kite_client.IST)
+
+
+def trading_bars_between(
+    start: Any,
+    end: Any,
+    seconds: int,
+    series: Optional[Sequence[Any]] = None,
+) -> int:
+    """How many bars of the ``seconds`` series fall in ``(start, end]``.
+
+    This is the bar-index difference between two bars - what ``i - entry_i``
+    gives a backtest that walks the series. It is deliberately *not* elapsed time
+    divided by the interval: the NSE is shut for 18 hours a day and all weekend,
+    so wall-clock arithmetic counts bars that never existed. A 20-bar cap
+    measured that way fired after 6 real bars on a position held overnight,
+    because one night alone is worth 18 phantom bars.
+
+    Both timestamps are floored to their bucket, which is why an entry at
+    10:15:09 counts as the 10:15 bar: a position opened inside a bar is held for
+    that bar.
+
+    **Given the series**, the answer is the index difference itself - count the
+    bars after ``start`` up to and including ``end``. That is exact by
+    construction, and it has to be: the calendar can only describe a normal
+    session, and neither series is only that. 8 Nov 2026 was the special Sunday
+    Diwali Muhurat session and printed two 60-minute bars on a day no weekday
+    grid contains; the GIFT feed quotes overnight and so closes a 09:00 bar on
+    15-minute bars, one bucket before the grid's 09:15. A generated grid misses
+    both, which put the tally a bar or two out of step with the very series the
+    cap is measured against - and the cap has to fire on the bar the backtest
+    would.
+
+    **Without the series** it falls back to the calendar: the session-anchored
+    grid of a normal day, on weekdays that are not trading holidays. That is an
+    approximation and is used only when no series is available - an older caller,
+    or a position whose series has not loaded yet.
+
+    A ``end`` at or before ``start`` is zero bars held, never negative.
+    """
+    if not seconds or seconds < 1:
+        return 0
+    first = _coerce(start)
+    last = _coerce(end)
+    if first is None or last is None:
+        return 0
+    if last <= first:
+        return 0
+
+    if series:
+        # Flooring against the series itself, not against a formula. The entry
+        # belongs to the last bar at or before it, and every bar after that up to
+        # and including ``end`` has been held. ``bucket_start`` cannot be used
+        # here: the GIFT feed's 09:00 bar buckets to 08:15 on a 09:15-anchored
+        # grid, and one such edge is enough to put the tally a bar out.
+        bars = sorted(
+            moment for moment in (_coerce(item) for item in series) if moment is not None
+        )
+        entry_bar = bisect_right(bars, first) - 1
+        held = bisect_right(bars, last) - 1 - entry_bar
+        return max(0, held)
+
+    first = bucket_start(first, seconds)
+    last = bucket_start(last, seconds)
+    if last <= first:
+        return 0
+
+    if seconds >= 86_400:
+        # A daily series has one bar per trading day; the session grid below
+        # would put a "bar" on every calendar day instead.
+        counted = 0
+        day = first.date() + timedelta(days=1)
+        while day <= last.date():
+            if is_trading_day(day):
+                counted += 1
+            day += timedelta(days=1)
+        return counted
+
+    counted = 0
+    day = first.date()
+    while day <= last.date():
+        if is_trading_day(day):
+            anchor = datetime.combine(day, SESSION_OPEN).replace(tzinfo=kite_client.IST)
+            close = datetime.combine(day, SESSION_CLOSE).replace(tzinfo=kite_client.IST)
+            opened = anchor
+            while opened < close:
+                if first < opened <= last:
+                    counted += 1
+                opened += timedelta(seconds=seconds)
+        day += timedelta(days=1)
+    return counted
 
 
 def align_to_session(
@@ -201,13 +356,22 @@ class GiftBarSource:
     is which.
     """
 
-    def __init__(self, feed: Any = None, interval: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        feed: Any = None,
+        interval: Optional[str] = None,
+        *,
+        premarket: bool = False,
+    ) -> None:
         self._feed = feed
         # The timeframe this book reads. None means the feed's own, which is the
         # single-timeframe case every deployment had before. A book asking for a
         # different one gets it built from the same ticks by the same feed - the
         # websocket is process-global and cannot be opened twice.
         self.interval = interval
+        # Whether the pre-open bars reach the strategy. Off by default: see
+        # ``StrategyConfig.premarket`` for what turning it on trades.
+        self.premarket = bool(premarket)
 
     @property
     def feed(self) -> Any:
@@ -296,6 +460,20 @@ class GiftBarSource:
         # ones that close while the futures leg can trade. See
         # :func:`bar_in_session` for why this is a signal gate and not
         # merely an execution one.
+        #
+        # A book with ``premarket`` on also sees the bars that close before the
+        # open, so a transition among them can be latched and filled at 09:15.
+        # The two sets are disjoint - the 09:00 bar closes exactly at the open
+        # and belongs to the session set - so this is a union, not a widening of
+        # the session rule.
+        if self.premarket:
+            # Merged and re-sorted, not concatenated: the series must stay
+            # chronological or the indicators read the pre-open bars *after* the
+            # session ones and every value is computed on a scrambled window.
+            merged = session_bars(series, self.seconds) + premarket_bars(
+                series, self.seconds
+            )
+            return sorted(merged, key=lambda candle: str(candle.get("time")))
         return session_bars(series, self.seconds)
 
     def bar_count(self) -> int:

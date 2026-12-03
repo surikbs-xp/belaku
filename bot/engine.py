@@ -35,7 +35,7 @@ from config import (
     strategy_configs,
     strategy_params,
 )
-from bar_source import GiftBarSource
+from bar_source import GiftBarSource, trading_bars_between
 from gift_nifty import GIFT_KEY, get_feed
 from strategy_run import StrategyRun
 from kite_client import (
@@ -196,9 +196,9 @@ class EngineState:
         }
 
 
-def required_bars() -> int:
+def required_bars(params: Optional[dict[str, Any]] = None) -> int:
     """Bars ``strategy.evaluate`` needs before it will produce a verdict."""
-    return strategy.required_bars()
+    return strategy.required_bars(params)
 
 
 # Where the owed-entry latch lives. In the ``settings`` table rather than in
@@ -555,6 +555,7 @@ class StrategyEngine:
         verdict: strategy.StrategyVerdict,
         run: Optional[StrategyRun] = None,
         params: Optional[dict[str, Any]] = None,
+        candles: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[dict[str, Any]]:
         """Close the open position when the signal says the trade is over.
 
@@ -597,9 +598,8 @@ class StrategyEngine:
         # which is exactly the double exposure the order manager exists to
         # prevent. The exit rule is per-run too: two books may differ.
         book = run.id if run is not None else self.strategy_id
-        # The caller's resolved params win: ``evaluate_run`` overlays the live
-        # config onto the active run's snapshot, so re-reading either source here
-        # would disagree with the params the verdict was actually computed under.
+        # The caller's resolved params win. It carries this book's exit rule and
+        # the shared PSAR values used to compute the verdict.
         resolved = params if params is not None else (
             run.params if run is not None else strategy_params()
         )
@@ -638,13 +638,13 @@ class StrategyEngine:
         # trend that has already run its 20 bars.
         max_hold = int(resolved.get("max_hold") or 0)
         if max_hold > 0:
-            held = self._bars_held(open_positions, verdict, run)
+            held = self._bars_held(open_positions, verdict, run, candles)
             if held is not None and held >= max_hold:
                 return self._time_exit(
                     held, max_hold, quantity, symbol, mode, book, verdict
                 )
 
-        if not strategy.exits(verdict, exit_rule):
+        if not strategy.exits(verdict, exit_rule, position=quantity):
             return None
 
         # getattr because a verdict stand-in (a test double, or an older cached
@@ -788,21 +788,26 @@ class StrategyEngine:
         first bar that closes in-session. An overnight position is real risk, and
         the morning's own bar is the state it should be judged against.
 
-        The rule is two-way, on the position the bot actually holds:
+        The rule is three-way, on the position the bot actually holds, and it is
+        **asserted at the open** rather than gated on a transition:
 
-        - **Against** the position: close it. The old leg is wrong, so it goes.
+        - **Against** the position: close it and open the other side, so the book
+          agrees with the morning's signal. The reversal is no longer conditional
+          on ``fresh``. A leg carried over the close is the one case where acting
+          on a state that has been in force all night is the *point*: the position
+          was opened on an older state and the morning says that state is wrong,
+          so leaving the book flat until an unrelated flip comes along sits out
+          the move the reconcile was built to catch.
         - **With** the position: leave it. It is already where the indicators
           point, and re-entering would pay a spread to duplicate a position.
+        - **No directional signal**: leave it. ``NO_SIGNAL`` says nothing about a
+          position that is already on, so the leg is carried to the
+          opposite-signal exit. Closing there would turn every indecisive session
+          into a round trip and pay a spread for no information.
 
-        Closing is unconditional, but *opening the opposite side* is not: it needs
-        a fresh signal, exactly like any other entry. A leg that is merely still
-        against an existing bearish state is closed and then left flat until the
-        pair forms again - otherwise the morning would reverse into a trade on the
-        very signal that has been in force all night, which is the re-entry the
-        transition rule exists to prevent.
-
-        A ``NO_SIGNAL`` bar is not a third case: it says nothing about the
-        position, so the leg is carried and left to the opposite-signal exit.
+        ``fresh`` is accepted and no longer changes the decision. It is kept in
+        the signature because the call site passes it and an older test doubles
+        it; the parameter documents what used to be conditional here.
         """
         manager = get_order_manager()
         mode = run.mode() if run is not None else get_execution_mode()
@@ -833,72 +838,73 @@ class StrategyEngine:
 
         action = BUY if target > 0 else SELL
         close_side = "long" if quantity > 0 else "short"
-        # Whether the opposite side may be opened. A leg that is against an
-        # *existing* state is still closed - it is wrong, and carrying it would be
-        # the bigger risk - but the reversal needs a fresh signal, so the bot goes
-        # flat and waits rather than trading the overnight state.
-        may_open = bool(fresh)
         detail = (
             f"{close_side} {abs(quantity)} in {symbol} against {signal} on the first "
-            "bar of the session; "
-            + ("flipping the overnight position." if may_open
-               else "closing it and waiting for a fresh signal.")
+            f"bar of the session; flipping to {action}."
         )
         log.warning("%s: %s", action, detail)
         result = manager.square_off(
             "SIGNAL_FLIP_AT_OPEN", source="OPEN_RECONCILE", symbol=symbol, mode=mode,
             strategy_id=book,
         )
-        if not result.ok:
+        closed = int((result.details or {}).get("closed_positions") or 0)
+        if not result.ok or closed == 0:
             # Not entered blindly. If the old leg did not close, opening the other
             # side would leave both - the double exposure the order manager
             # refuses everywhere else.
+            close_reason = result.reason or "square-off was not confirmed"
+            reason = f"close failed: {close_reason}"
             log.error(
                 "Open reconcile could not close %s (%s); not opening the opposite leg",
-                symbol, result.reason,
+                symbol, close_reason,
             )
+            with self._lock:
+                self.state.orders_blocked += 1
+                self.state.last_action = f"{action} at open blocked"
+                self.state.last_action_at = db.iso()
+                self.state.last_result = {
+                    "ok": False,
+                    "action": action,
+                    "symbol": symbol,
+                    "strategy_id": book,
+                    "reason": reason,
+                    "reconcile": True,
+                }
+                if run is not None:
+                    run.state.last_action = self.state.last_action
+                    run.state.last_action_at = self.state.last_action_at
+                    run.state.last_result = dict(self.state.last_result)
             return {
                 "action": action,
                 "detail": detail,
                 "result": result,
                 "opened": False,
-                "reason": f"close failed: {result.reason}",
+                "reason": reason,
             }
 
-        if not may_open:
-            # Closed, and deliberately left flat. Recorded so the dashboard can
-            # tell this from a reconcile that never ran.
-            db.record_signal(
-                "FLAT", f"OPEN {detail}", True, "closed at the open; no fresh signal"
-            )
-            with self._lock:
-                self.state.orders_sent += 1
-                self.state.last_action = "FLAT at open (reconcile)"
-                self.state.last_action_at = db.iso()
-                self.state.last_result = {
-                    "ok": True, "action": "FLAT", "reason": detail, "reconcile": True,
-                }
-            return {
-                "action": "FLAT",
-                "detail": detail,
-                "result": result,
-                "opened": False,
-                "closed": True,
-            }
-
-        # Recorded here as well as in the executor. This runs *before* the normal
-        # transition, so that could otherwise skip a flip it would have placed,
-        # leaving the reconcile invisible in the signal log.
-        db.record_signal(action, f"OPEN {detail}", True, "reconciled at the open")
+        lots = int(run.lots if run is not None else getattr(settings, "default_lots", 1))
         entry = manager.process_signal(
             {
                 "action": action,
                 "symbol": symbol,
-                "qty_lots": settings.default_lots,
+                "qty_lots": lots,
                 "strategy": book,
                 "signal_detail": detail,
             },
             source="OPEN_RECONCILE",
+            strategy_id=book,
+        )
+        entry_data = entry.to_dict()
+        entry_reason = (
+            entry_data.get("reason")
+            or getattr(entry, "reason", None)
+            or "reconciled at the open"
+        )
+        db.record_signal(
+            action,
+            f"OPEN {detail}",
+            bool(entry.ok),
+            entry_reason,
             strategy_id=book,
         )
         with self._lock:
@@ -910,9 +916,18 @@ class StrategyEngine:
                 self.state.last_action = f"{action} at open blocked"
             self.state.last_action_at = db.iso()
             self.state.last_result = {
-                "ok": entry.ok, "action": action, "reason": detail,
+                **entry_data,
+                "ok": bool(entry.ok),
+                "action": action,
+                "symbol": symbol,
+                "strategy_id": book,
+                "reason": entry_reason,
                 "reconcile": True,
             }
+            if run is not None:
+                run.state.last_action = self.state.last_action
+                run.state.last_action_at = self.state.last_action_at
+                run.state.last_result = dict(self.state.last_result)
         return {
             "action": action,
             "detail": detail,
@@ -949,6 +964,16 @@ class StrategyEngine:
         """
         return self.evaluate_run(self.run, force=force)
 
+    def _resolved_params(self, run: StrategyRun) -> dict[str, Any]:
+        """Resolve this run's settings, refreshing only process-wide indicators."""
+        params = dict(run.params)
+        if run is self.run:
+            fresh = strategy_params()
+            for key in ("psar_start", "psar_increment", "psar_maximum"):
+                if key in fresh:
+                    params[key] = fresh[key]
+        return params
+
     def evaluate_run(self, run: StrategyRun, force: bool = False) -> dict[str, Any]:
         """Evaluate one strategy's series and act on the verdict.
 
@@ -964,11 +989,18 @@ class StrategyEngine:
             # The process feed was replaced (a reconnect, or a test stub). The
             # run must follow it rather than read a series that has stopped.
             #
-            # The interval is carried across. Rebuilding without it silently
-            # reset the book to the feed's own timeframe: a 15-minute book
-            # became 60-minute on the first reconnect, so it reported - and
-            # evaluated - the wrong series for the rest of the process's life.
-            source = GiftBarSource(get_feed(), interval=source.interval)
+            # The interval and the pre-market switch are carried across.
+            # Rebuilding without them silently reset the book: dropping the
+            # interval turned a 15-minute book into a 60-minute one on the first
+            # reconnect, and dropping ``premarket`` turned the pre-open gate back
+            # on, so a book that had opted into pre-market signals stopped seeing
+            # them for the rest of the process's life - with nothing in the log to
+            # say why.
+            source = GiftBarSource(
+                get_feed(),
+                interval=source.interval,
+                premarket=getattr(source, "premarket", False),
+            )
             run.source = source
         # Kite history is authoritative; refresh it so the indicators run on
         # exchange OHLC rather than tick-built approximations.
@@ -977,17 +1009,8 @@ class StrategyEngine:
         except Exception as exc:  # pragma: no cover - network
             log.warning("History refresh failed for %s: %s", run.id, exc)
         candles = source.candles()
-        # The active run reads the parameters afresh, so a change to the config
-        # takes effect without rebuilding the engine. Other runs keep their own
-        # snapshot, because each strategy has its own settings.
-        params = run.params
-        if run is self.run:
-            fresh = strategy_params()
-            # Only overlay the keys the live config actually answers for; a run
-            # built from STRATEGY_<n>_* may carry parameters the flat namespace
-            # knows nothing about.
-            params = {**params, **fresh} if fresh else dict(params)
-        needed = required_bars()
+        params = self._resolved_params(run)
+        needed = required_bars(params)
         # The engine-level warm-up counters describe the *active* run, because
         # that is the one the hero panel shows. Writing them from every run let
         # the last strategy to evaluate win: with one book on 63 bars and another
@@ -1152,7 +1175,6 @@ class StrategyEngine:
         before_first_session_close = self._bar_before_first_session_close(
             newest, source.seconds, market_open
         )
-
         # The owed-entry latch is recorded *before* the session gate, because the
         # gate is exactly what defers the entry. A transition that closes
         # out-of-session is the case the latch exists for: the order is dropped,
@@ -1176,7 +1198,21 @@ class StrategyEngine:
         # flipped. It is not gated on the session: a position that is wrong must
         # be closable whenever the signal says so, and blocking an exit would be
         # far worse than blocking an entry.
-        exit_report = self.exit_on_signal(verdict, run, params)
+        #
+        # The one exception is a bar that closes before the session opens. The
+        # venue is shut, so a square-off there is rejected and the position stays
+        # on the ledger - the exit would log an error and retry, and the retry is
+        # the next bar's business anyway. Deferring to the first in-session bar
+        # loses nothing, because the open reconcile closes *and* reverses the
+        # held-over leg on that bar. This only became reachable once the flip exit
+        # was decided against the position: a leg carried over the close against a
+        # state that has been in force all night now qualifies, where before it
+        # needed a transition that had already happened.
+        exit_report = (
+            None
+            if before_first_session_close
+            else self.exit_on_signal(verdict, run, params, candles)
+        )
         if exit_report is not None:
             confirmed = exit_report.get("confirmed", True)
             # An unconfirmed exit leaves the old position on the ledger while the
@@ -1365,7 +1401,7 @@ class StrategyEngine:
                 run.id,
                 action,
                 manager.current_symbol() or "",
-                int(getattr(settings, "default_lots", 1)),
+                int(run.lots),
                 lot_size=int(getattr(settings, "lot_size", 65)),
                 mode=run.mode(),
             )
@@ -1413,8 +1449,15 @@ class StrategyEngine:
         # The latch is cleared only once the entry is actually on the ledger. A
         # rejected or unfilled order leaves it owed, so the next bar tries again
         # instead of the signal being silently consumed by a failed attempt.
+        #
+        # A *deferred* result is the exception, and it is the pre-market case: the
+        # order path refused because the exchange is shut, which is exactly the
+        # state the latch exists to carry. Clearing it there would drop the entry
+        # the book opted into pre-market signals to catch.
         if isinstance(result, dict) and result.get("ok"):
             self._set_pending_signal(None, None, run)
+        elif isinstance(result, dict) and result.get("deferred"):
+            self._set_pending_signal(signal, newest, run)
         return {"ok": True, "signal": signal, "detail": verdict.detail, "action": action,
                 "result": result}
 
@@ -1423,14 +1466,24 @@ class StrategyEngine:
         positions: list[dict[str, Any]],
         verdict: Any,
         run: Optional[StrategyRun] = None,
+        candles: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[int]:
-        """How many bars the oldest open position has been held, or None.
+        """How many trading bars the oldest open position has been held, or None.
 
         Counted from the position's own ``entry_time`` against the bar the
         verdict was computed on, so it is a property of the trade rather than of
         the process. A restart, a reconnect or a missed bar therefore cannot
         reset the clock - which is the failure mode that would matter, because a
         cap that silently restarts is a cap that never fires.
+
+        It is a count of **bars**, not of elapsed time: the NSE is shut for 18
+        hours a day and all weekend, so dividing the elapsed seconds by the
+        interval counts bars that never existed. A ``max_hold`` of 20 read that
+        way fired after 6 real 60-minute bars on a position held overnight, and
+        put the live book at odds with the backtest, whose cap is an index
+        difference over the series. :func:`bar_source.trading_bars_between` is
+        that index difference, and ``candles`` - the series this verdict was
+        computed on - lets it be exact rather than inferred from the calendar.
 
         Returns None when the entry time cannot be read or the bar is unknown.
         The caller then leaves the position alone: an unmeasurable hold must not
@@ -1465,7 +1518,11 @@ class StrategyEngine:
                 oldest = entered
         if oldest is None:
             return None
-        return int((bar_time - oldest).total_seconds() // seconds)
+        series = [
+            candle.get("time") if isinstance(candle, dict) else candle
+            for candle in candles or []
+        ]
+        return trading_bars_between(oldest, bar_time, seconds, series)
 
     def _bar_seconds(self, run: Optional[StrategyRun] = None) -> Optional[int]:
         """The bar length of the series this run trades, in seconds."""
@@ -1744,7 +1801,7 @@ class StrategyEngine:
         payload: dict[str, Any] = {
             "action": action,
             "symbol": symbol,
-            "qty_lots": settings.default_lots,
+            "qty_lots": int(run.lots if run is not None else settings.default_lots),
             # The bar this *book* acted on, not the engine's. ``_last_bar_at``
             # tracks the active run only, so a 60-minute book's order was stamped
             # with the 15-minute book's bar - and the duplicate guard then
@@ -1943,6 +2000,7 @@ class StrategyEngine:
         slot: str,
         candles: list[dict[str, Any]],
         bar_at: Optional[str],
+        params: Optional[dict[str, Any]] = None,
     ) -> Optional[strategy.StrategyVerdict]:
         """Evaluate ``candles`` once per bar, reusing the result across polls.
 
@@ -1950,7 +2008,8 @@ class StrategyEngine:
         backfilled history invalidates it. Returns ``None`` while the series is
         still too short to evaluate.
         """
-        if bar_at is None or len(candles) < required_bars():
+        resolved = dict(params) if params is not None else self._resolved_params(self.run)
+        if bar_at is None or len(candles) < required_bars(resolved):
             return None
         key = (bar_at, len(candles))
         with self._lock:
@@ -1958,7 +2017,7 @@ class StrategyEngine:
             if cached is not None and cached[0] == key:
                 return cached[1]
         try:
-            verdict = strategy.evaluate(candles, strategy_params())
+            verdict = strategy.evaluate(candles, resolved)
         except strategy.InsufficientData:
             return None
         with self._lock:
@@ -2006,9 +2065,12 @@ class StrategyEngine:
         # it actually acts on. The forming bar is still reported - as
         # `current_bar_in_progress` and `forming_bar_at` - but it never decides a
         # signal.
-        current_verdict = self._cached_verdict("current", closed_candles, last_closed_bar_at)
+        params = self._resolved_params(self.run)
+        current_verdict = self._cached_verdict(
+            "current", closed_candles, last_closed_bar_at, params
+        )
         previous_verdict = self._cached_verdict(
-            "previous", closed_candles[:-1], prior_closed_bar_at
+            "previous", closed_candles[:-1], prior_closed_bar_at, params
         )
 
         market = market_status()

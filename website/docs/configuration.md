@@ -162,7 +162,7 @@ so `DB_PATH`, `LOG_FILE` and `HOLIDAY_CACHE_PATH` must all point at `/data`.
 | Variable | Default | Notes |
 |---|---|---|
 | `GIFT_CANDLE_INTERVAL` | `60minute` | Bar interval for the signal feed. Kite's valid names are `minute`, `3minute`, `5minute`, `10minute`, `15minute`, `30minute`, `60minute`, `day` — `1minute` is rejected and silently returns no bars. |
-| `STRATEGY_EXIT` | `flip` | `flip` holds through a `NO_SIGNAL` bar and closes when the pair reverses; `flat` closes on the first disagreement. See [Strategy](./strategy.md#exit-rules). |
+| `STRATEGY_EXIT` | `flip` | Legacy fallback only. The built-in GIFT 15m and NIFTY 60m books have their own fixed exit rules; this variable does not override them. See [Strategy](./strategy.md#exit-rules). |
 | `STRATEGY_PSAR_START` | `0.02` | PSAR step. |
 | `STRATEGY_PSAR_INCREMENT` | `0.02` | PSAR increment. |
 | `STRATEGY_PSAR_MAXIMUM` | `0.2` | PSAR ceiling. |
@@ -188,25 +188,26 @@ also explains why two strategies in one contract can cancel each other.
 | `STRATEGY_<n>_LIVE` | `0` | Initial LIVE/PAPER choice; the dashboard toggle persists it. |
 | `STRATEGY_<n>_FILTER_ADX` | *(off)* | Only enter when ADX(14) exceeds this. |
 | `STRATEGY_<n>_FILTER_MA` | `100` for the 60m book, off for 15m | Only enter on the trend's side of this SMA. |
-| `STRATEGY_<n>_MAX_HOLD` | `20` for the 60m book, off for 15m | Close after this many bars, then wait for the next fresh signal. |
+| `STRATEGY_<n>_MAX_HOLD` | off (`0`) | Optional time exit after this many trading bars. |
+| `STRATEGY_<n>_PREMARKET` | `0` | `1` lets a signal formed in the hour before the open fire at 09:15. See [pre-market signals](./execution.md#pre-market-signals). |
 
 There is no stop-loss to configure. Neither book carries an initial stop or a
 trailing stop: the signal is the only exit, so `STRATEGY_<n>_STOP_LOSS` and the
 `TRAIL_*` keys no longer exist. See
 [why there is no trail](./multi-strategy.md#why-there-is-no-trail).
 
-`MAX_HOLD` is a **time** exit, not a price stop, and that distinction is why it
-works where a stop does not. A 60-minute NIFTY bar ranges about 129 points, so
-any stop tight enough to cap a loss sits inside the bar's own noise: measured on
-three years of bars, a stop was overshot by a mean of 49 points and filled at its
-own price on 1% of exits. A time exit has no fill to be gamed — it closes at the
-bar's close, a price that actually traded.
+`MAX_HOLD` is an optional time-based exit, measured in trading bars. It is
+disabled by default for both books (`0`); the 60m book instead exits when its
+signal turns opposite. To opt into a cap, set `STRATEGY_2_MAX_HOLD` to a
+positive number. Historical backtests showed different results with a 20-bar
+cap, but that result is sample-specific and the cap is not active by default.
 
-What it buys is re-entry. Without a cap, 178 of 226 trades ran past 20 bars and
-the profit sat in the long tail; with the cap the same trend is harvested
-repeatedly instead of ridden once. Trade count rises 63% and gross per trade
-rises from +12.88 to +26.78 points, which more than pays for the extra round
-trips. It is the largest single contributor to the 60m book's result.
+With the cap disabled, a 60m position can remain open across sessions and
+overnight until its signal exit or a manual square-off. Overnight positions are
+reconciled on the first in-session bar; see
+[execution behavior](./execution.md). When enabled, the cap counts trading bars,
+not elapsed hours, so nights, weekends and holidays do not count toward it. See
+[the hold cap](./strategy.md#optional-hold-cap).
 
 **The 60m book ships with both filters on; the 15m book ships with neither.**
 Both were measured on 60-minute bars and make the 15-minute book *worse*

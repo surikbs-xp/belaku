@@ -75,7 +75,9 @@ numbers, including why the apparent edge does not survive out-of-sample.
 
 ### Exit rules
 
-The rule is selectable with `STRATEGY_EXIT`:
+Each built-in book uses its own configured rule: GIFT NIFTY 15m uses `flat`,
+while NIFTY 60m uses `flip`. `STRATEGY_EXIT` is retained only for the legacy
+fallback book and does not override either built-in strategy.
 
 | Value | Exit | Then |
 |---|---|---|
@@ -92,32 +94,23 @@ deferring it took 480 of 959 flips.
 Close-then-open is the order the broker sees. Opening the new side first would
 briefly carry both, which the order manager refuses everywhere else.
 
-### The hold cap
+### Optional hold cap
 
-`STRATEGY_<n>_MAX_HOLD` closes a position once it has been open that many bars,
-then waits for the next fresh signal. The 60m book ships with 20; the 15m book
-has it off.
+`STRATEGY_<n>_MAX_HOLD` can close a position after a configured number of
+trading bars. It is **off by default** for both books (`0`). The 60m book exits
+on its opposite signal, holding through `NO_SIGNAL`; set `STRATEGY_2_MAX_HOLD`
+to a positive value only if a time-based exit is desired.
 
-It is a **time** exit, not a price stop, and that is why it works where a stop
-does not. A 60-minute NIFTY bar ranges about 129 points, so any stop tight enough
-to cap a loss sits inside the bar's own noise — measured on three years of bars,
-a stop was overshot by a mean of 49 points and filled at its own price on 1% of
-exits. A time exit has no fill to be gamed: it closes at the bar's close, a price
-that actually traded.
+A cap changes the trade model: in the historical sample, enabling 20 bars
+increased trade count and gross per trade, but past results do not guarantee
+future performance. With the cap disabled, positions may remain open across
+sessions and overnight until the configured signal exit or a manual square-off.
+The next session's first in-session bar reconciles an overnight position; see
+[overnight positions](./execution.md#overnight-positions).
 
-What it buys is re-entry. Without a cap, 178 of 226 trades ran past 20 bars and
-the profit sat in the long tail; with the cap the same trend is harvested
-repeatedly instead of ridden once. Trade count rises 63% and gross per trade
-rises from +12.88 to +26.78 points, which more than pays for the extra round
-trips.
-
-A time exit reports **no reversal**, so the book goes flat and re-enters on the
-next fresh transition. Re-entering on the closing bar would defeat the cap: that
-bar is by definition still inside the trend that has already run its 20 bars.
-
-The clock is the *position's*, counted from its `entry_time` against the bar the
-verdict was computed on. A restart, a reconnect or a missed bar therefore cannot
-reset it — a cap that silently restarts is a cap that never fires.
+When enabled, the cap counts **trading bars**, not elapsed hours. Weekends,
+exchange holidays and shut hours are not counted, and the count does not reset
+on process restart or reconnect.
 
 A run of bullish bars therefore produces exactly one entry, because only the bar
 where the pair *starts* agreeing is a signal. That is what makes an exit final:

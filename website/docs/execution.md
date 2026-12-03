@@ -214,10 +214,39 @@ resumes the same intent instead of forgetting it. It is cleared when the entry
 fills, or when a flip exit closes the trade it belonged to — never merely because
 a bar went by.
 
-The reconcile closes an opposing overnight leg unconditionally, but only *opens*
-the opposite side on a fresh signal. A leg that is against an existing state is
-closed and the bot goes flat: reversing on a signal that has been in force all
-night is exactly the re-entry the transition rule forbids.
+The reconcile **asserts the book at the open**. An opposing overnight leg is
+closed and the other side opened, whether or not the morning's signal is a fresh
+transition. A leg carried over the close was opened on an older state; the
+morning saying that state is wrong is the one case where acting on a signal that
+has been in force all night is the point. Requiring a fresh transition here left
+the book flat and sat out the move the reconcile exists to catch.
+
+An agreeing leg is left alone — re-entering would pay a spread to duplicate a
+position — and a `NO_SIGNAL` bar leaves it alone too, because the pair
+disagreeing says nothing about a position that is already on.
+
+### Pre-market signals
+
+`STRATEGY_<n>_PREMARKET=1` lets a book see the bars that close in the hour before
+the open, so a transition among them is latched and filled at 09:15 instead of
+being dropped. It is **off by default**, and that default is measured: over three
+years of 60-minute GIFT bars, half of all fresh signals fired out of session and
+the median drift between the signal bar's close and the first in-session fill was
+60 points, against a 50-point stop on the 15-minute book. Turning it on is a
+choice to trade that drift.
+
+The window is bounded to the hour before the open. GIFT quotes ~20 hours a day, so
+an unbounded "before the open" would admit the whole of the previous evening and
+the small hours — a signal formed at 03:15 is not a pre-market signal, it is a
+six-hour-old one. The pre-open set is disjoint from the session set: the 09:00
+15-minute bar closes exactly at 09:15 and is therefore the first *in-session* bar,
+not a pre-market one.
+
+The book evaluates the pre-market bars and latches a new directional transition;
+it does not submit an entry or square off a position while the futures venue is
+closed. On the first in-session bar, the signal must still agree before the
+latched entry is placed. An overnight position is reconciled on that same
+in-session bar.
 
 ## Two strategies, one instrument
 
