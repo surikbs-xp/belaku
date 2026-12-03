@@ -11561,6 +11561,18 @@ def test_mcx_live_calendar_fails_closed_beyond_verified_coverage() -> None:
     assert "verified only through 2026-12-31" in live_calendar_error(date(2027, 1, 1))
 
 
+def test_mcx_calendar_is_included_in_docker_build_context() -> None:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    rules = (root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+
+    assert "!bot/data/" in rules
+    assert "bot/data/*" in rules
+    assert "!bot/data/mcx_holidays.json" in rules
+    assert (root / "bot" / "data" / "mcx_holidays.json").is_file()
+
+
 def test_silvermic_book_defaults_to_paper_and_allows_explicit_live_opt_in(
     monkeypatch, tmp_path
 ) -> None:

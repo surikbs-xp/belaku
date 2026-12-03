@@ -13,6 +13,9 @@ data
 .env.*
 bot/.env
 # Runtime state: the operator's log file and holiday cache live here and must
-# not be baked into a published image.
+# not be baked into a published image. The checked-in MCX holiday calendar is
+# the one exception because LIVE readiness depends on it.
 bot/logs
-bot/data
+!bot/data/
+bot/data/*
+!bot/data/mcx_holidays.json
