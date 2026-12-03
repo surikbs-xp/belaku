@@ -30,7 +30,8 @@ paper_mirror.db-wal
 *.sqlite
 *.sqlite3
 bot/logs/
-bot/data/
+bot/data/*
+!bot/data/mcx_holidays.json
 
 # Database backups. These hold the full trading record - positions, orders,
 # trades, PnL - and belong off-box, not in a public repository.

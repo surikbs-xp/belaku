@@ -48,8 +48,9 @@ additionally pinned to `WARNING`, because at `DEBUG` it prints the
 | `GET` | `/api/trades?limit=&mode=` | Settled round trips with fees and net PnL |
 | `GET` | `/api/analytics` | Trade statistics (KPIs, streaks, breakdowns) |
 The API reads the shared futures ledger for both NIFTY and SILVERMIC books;
-positions and orders retain their strategy id, symbol and mode. The Silver
-books are PAPER-only and cannot be switched to LIVE through `/api/books/mode`.
+positions and orders retain their strategy id, symbol and mode. Silver books
+default to PAPER and can be switched to LIVE through `/api/books/mode` only after
+the MCX-specific pre-flight passes.
 
 ## Ledger
 
@@ -91,6 +92,7 @@ no longer shows them. Kept because they are still served.
 | `POST` | `/api/panic` | `{"confirm":true,"reason":str}` | Square off every book and pause |
 | `POST` | `/api/stop-all` | `{"confirm":true,"reason":str}` | Emergency halt: block new entries in every book, close nothing. Latches across restarts. |
 | `POST` | `/api/stop-all/clear` | — | Lift the STOP ALL latch |
+| `GET` | `/api/live/readiness?strategy_id=` | — | LIVE pre-flight; accepts a strategy id for exchange/book-specific checks |
 | `POST` | `/api/orders/reconcile?mode=` | — | Resolve unresolved orders against the Zerodha order book now, and cross-check the trade book. `mode` defaults to the process mode; the dashboard passes the mode it is showing. |
 | `POST` | `/api/books/mode` | `{"strategy_id":str,"mode":"PAPER\|LIVE","confirm":bool}` | Switch one book's mode |
 | `POST` | `/api/books/pause` | `{"strategy_id":str,"paused":bool,"reason":str}` | Pause or resume one book |
@@ -101,8 +103,11 @@ no longer shows them. Kept because they are still served.
 The per-book endpoints are what the strategy panels use. Each is scoped to
 one `strategy_id`, so pausing or squaring off one book never touches the other's
 position in the same contract. `/api/books/mode` refuses `LIVE → PAPER` while
-that book still holds a live position, requires `confirm=true` to arm NIFTY
-books LIVE, and refuses LIVE for the PAPER-only SILVERMIC books.
+that book still holds a live position and requires `confirm=true` for LIVE.
+Silver readiness validates its current MCX contract, commodity margin pool,
+broker/ledger positions and the MCX holiday calendar. The checked-in calendar
+covers 2026; LIVE entries fail closed beyond it until the official schedule is
+updated.
 
 `/api/books/manual-order` is routed through the same path as an automated
 signal, so a manual entry inherits that book's exchange session gate, the pause switch, the

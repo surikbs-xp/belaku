@@ -5,9 +5,8 @@ sidebar_position: 5
 # Strategy books
 
 The bot runs four configured books. Each has its own signals, positions, orders,
-quantity and P&L. The NIFTY books have independent LIVE/PAPER toggles; the
-SILVERMIC books are locked to PAPER while MCX live routing and holiday handling
-remain unvalidated.
+quantity and P&L. Every book defaults to PAPER and has an independent LIVE/PAPER
+toggle. Silver LIVE is gated by MCX-specific readiness and the verified calendar.
 
 | | GIFT NIFTY 15m | NIFTY 60m | SILVERMIC 15m | SILVERMIC 60m |
 |---|---|---|---|---|
@@ -17,7 +16,7 @@ remain unvalidated.
 | Exit rule | `flat` | `flip` | `flat` | `flip` |
 | MA entry filter | off | SMA 100 | off | SMA 100 |
 | Size | configurable | configurable | 1 lot | 1 lot |
-| Mode | PAPER/LIVE | PAPER/LIVE | PAPER only | PAPER only |
+| Mode | PAPER/LIVE | PAPER/LIVE | PAPER by default; LIVE opt-in | PAPER by default; LIVE opt-in |
 | Stop-loss | none | none | none | none |
 
 None of the four books carries a stop-loss or a trailing stop. The signal is the only exit,
@@ -27,8 +26,8 @@ measure. See [why there is no trail](#why-there-is-no-trail).
 ## These are the specification, not defaults
 
 The source, timeframe, exit rule and display name come from the code, not from
-the environment. SILVERMIC ids, size and PAPER-only mode are fixed so an old
-`STRATEGY_3_*` variable cannot redirect or arm the new commodity book.
+the environment. SILVERMIC ids, one-lot size and PAPER default are fixed so
+deployment overrides cannot redirect, resize or arm a commodity book.
 
 `STRATEGY_<n>_*` still tunes the operational knobs:
 
@@ -37,17 +36,18 @@ the environment. SILVERMIC ids, size and PAPER-only mode are fixed so an old
 | `STRATEGY_<n>_ID` | NIFTY ledger book id. Silver ids are fixed. |
 | `STRATEGY_<n>_LOTS` | NIFTY position size. Silver books are fixed at one lot. |
 | `STRATEGY_<n>_ENABLED` | `0` leaves it configured but not started. |
-| `STRATEGY_<n>_LIVE` | NIFTY initial mode. Silver ignores this setting and cannot be switched to LIVE. |
+| `STRATEGY_<n>_LIVE` | NIFTY initial mode. Silver ignores this setting and always starts in PAPER. |
 | `STRATEGY_<n>_FILTER_ADX` | Optional entry gate on trend strength. |
 | `STRATEGY_<n>_FILTER_MA` | Optional entry gate on the trend's side of an SMA. |
 
 `<n>` is 1–4 in the table order above. The Silver entries at 3 and 4 are
-reserved; their instrument identity and one-lot PAPER mode cannot be overridden.
+reserved; their instrument identity and one-lot sizing cannot be overridden.
+Silver LIVE requires explicit per-book confirmation in the dashboard.
 
 :::warning[Numbering is a label, not a position]
 A deployment that left `STRATEGY_1_*` unset used to get an implied GIFT book
 from flat keys. The built-in set is now explicit, and old variables at 3/4 are
-treated as operational flags only; they cannot change the Silver contracts.
+treated as operational flags only; they cannot change or arm the Silver books.
 
 The engine logs all enabled books at startup.
 :::

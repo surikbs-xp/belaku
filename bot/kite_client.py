@@ -19,6 +19,7 @@ from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from typing import Any, Optional
 
 from config import LIVE, PAPER, settings
+from mcx_calendar import get_mcx_calendar
 from market_calendar import get_calendar
 
 try:  # The SDK is mandatory for LIVE mode but optional for paper trading.
@@ -99,14 +100,16 @@ def market_status(
 
     NSE uses its maintained holiday calendar and fails closed if it is
     unavailable. MCX's commodity session changes close time with US daylight
-    saving; its holiday calendar is not part of this application, so the MCX
-    result is explicitly marked weekday-only. SilverMicro is PAPER-only until
-    that calendar and live execution are validated.
+    saving and uses the verified holiday calendar. Special MCX holiday sessions
+    are blocked until their exact hours are configured.
+    LIVE entries additionally require a calendar covering the current date.
     """
     now = now or datetime.now(IST)
     if exchange.upper() == "MCX":
         if now.tzinfo is None:
             now = now.replace(tzinfo=IST)
+        else:
+            now = now.astimezone(IST)
         open_time = now.replace(
             hour=MCX_MARKET_OPEN[0], minute=MCX_MARKET_OPEN[1], second=0, microsecond=0
         )
@@ -114,8 +117,17 @@ def market_status(
         close_time = now.replace(
             hour=close_hm.hour, minute=close_hm.minute, second=0, microsecond=0
         )
+        calendar = get_mcx_calendar()
+        calendar_status = calendar.status(now.date())
+        holiday = calendar_status["holiday"]
         if now.weekday() >= 5:
             is_open, reason = False, "Weekend - MCX closed"
+        elif holiday:
+            is_open = False
+            reason = (
+                f"MCX holiday - {holiday['name']}; "
+                "special-session hours are not configured"
+            )
         elif now < open_time:
             is_open, reason = False, "Pre-market - MCX opens 09:00 IST"
         elif now > close_time:
@@ -123,16 +135,20 @@ def market_status(
                 f"Post-market - MCX closed at {close_hm.hour:02d}:{close_hm.minute:02d} IST"
             )
         else:
-            is_open, reason = True, "MCX session (weekday calendar only)"
+            is_open, reason = True, (
+                "MCX session" if calendar_status["covered"]
+                else "MCX session (weekday calendar only)"
+            )
         return {
             "is_open": is_open,
             "now_ist": now.isoformat(timespec="seconds"),
             "session_open": open_time.isoformat(timespec="seconds"),
             "session_close": close_time.isoformat(timespec="seconds"),
             "reason": reason,
-            "holiday": None,
-            "calendar_known": False,
-            "calendar_source": "weekday-only; MCX holiday calendar unavailable",
+            "holiday": holiday["name"] if holiday else None,
+            "calendar_known": calendar_status["covered"],
+            "calendar_source": calendar_status["source"],
+            "calendar_coverage_through": calendar_status["coverage_through"],
         }
 
     open_time = now.replace(hour=MARKET_OPEN[0], minute=MARKET_OPEN[1], second=0, microsecond=0)
@@ -1299,12 +1315,13 @@ class KiteClient:
             raise RuntimeError(self._auth_error or "KiteConnect is not initialised")
         return self.kite.positions().get("net", [])
 
-    def available_cash(self) -> Optional[float]:
+    def available_cash(self, exchange: str = "NFO") -> Optional[float]:
         data = self.margins()
         if not data:
             return None
-        equity = data.get("equity", {}) or {}
-        return (equity.get("available") or {}).get("live_balance")
+        segment = "commodity" if exchange.upper() == "MCX" else "equity"
+        margins = data.get(segment, {}) or {}
+        return (margins.get("available") or {}).get("live_balance")
 
     def required_margin(
         self,
@@ -1331,7 +1348,10 @@ class KiteClient:
         if (self.is_paper and not force) or not self.sdk_ready:
             return None
         order: dict[str, Any] = {
-            "exchange": self.kite.EXCHANGE_NFO,
+            "exchange": getattr(
+                self.kite,
+                f"EXCHANGE_{'MCX' if symbol.startswith('SILVERMIC') else 'NFO'}",
+            ),
             "tradingsymbol": symbol,
             "transaction_type": transaction_type.upper(),
             "variety": self.kite.VARIETY_REGULAR,

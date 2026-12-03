@@ -65,6 +65,7 @@ from config import (
 from engine import get_engine
 from gift_nifty import GIFT_KEY, get_feed, reset_feed
 from kite_client import expiry_label, future_symbol, get_client, market_status
+from mcx_calendar import get_mcx_calendar, live_calendar_error
 from market_calendar import get_calendar
 from order_manager import BUY, SELL, get_order_manager
 from watchdog import get_watchdog
@@ -1227,7 +1228,7 @@ def api_portfolio() -> dict[str, Any]:
     }
 
 
-def _live_readiness() -> dict[str, Any]:
+def _live_readiness(strategy_id: Optional[str] = None) -> dict[str, Any]:
     """Everything that must be true before LIVE can be armed, and what is not.
 
     Surfaced rather than enforced by convention: a silent LIVE block is worse
@@ -1236,6 +1237,11 @@ def _live_readiness() -> dict[str, Any]:
     """
     client = get_client()
     manager = get_order_manager()
+    is_silver_book = bool(
+        strategy_id
+        and getattr(manager, "_silvermic_book", lambda _strategy_id: False)(strategy_id)
+    )
+    exchange = "MCX" if is_silver_book else "NFO"
     session = client.session_status()
     calendar = get_calendar()
     checks: list[dict[str, Any]] = []
@@ -1255,17 +1261,40 @@ def _live_readiness() -> dict[str, Any]:
         "API key, secret and access token present" if settings.is_live_configured
         else "Set KITE_API_KEY, KITE_API_SECRET and KITE_ACCESS_TOKEN",
     )
-    add(
-        "holiday_calendar",
-        calendar.available,
-        f"NSE calendar loaded ({calendar.status()['count']} dates)"
-        if calendar.available else "No NSE holiday calendar; session cannot be verified",
+    if is_silver_book:
+        mcx_calendar = get_mcx_calendar()
+        calendar_error = live_calendar_error(datetime.now(db.IST).date())
+        add(
+            "holiday_calendar",
+            calendar_error is None,
+            (
+                f"MCX holiday calendar verified through "
+                f"{mcx_calendar.status(datetime.now(db.IST).date())['coverage_through']}"
+                if calendar_error is None else calendar_error
+            ),
+        )
+    else:
+        add(
+            "holiday_calendar",
+            calendar.available,
+            f"NSE calendar loaded ({calendar.status()['count']} dates)"
+            if calendar.available else "No NSE holiday calendar; session cannot be verified",
+        )
+    globally_paused = bool(getattr(manager, "paused", False))
+    book_paused = bool(
+        strategy_id
+        and getattr(manager, "book_paused", lambda _strategy_id: False)(strategy_id)
+    )
+    paused = globally_paused or book_paused
+    pause_reason = (
+        getattr(manager, "book_paused_reason", lambda _strategy_id: None)(strategy_id)
+        if book_paused else getattr(manager, "paused_reason", None)
     )
     add(
         "not_paused",
-        not manager.paused,
-        "Strategy running" if not manager.paused
-        else f"Strategy paused ({manager.paused_reason or 'PAUSED'})",
+        not paused,
+        "Strategy running" if not paused
+        else f"Strategy paused ({pause_reason or 'PAUSED'})",
     )
     # The emergency latch outranks every other check: while it is engaged the
     # bot will refuse every entry, so arming LIVE would produce a bot that looks
@@ -1320,18 +1349,28 @@ def _live_readiness() -> dict[str, Any]:
     if not runs:
         add("strategy_ready", False, "Engine reported no strategy books to check")
     if runs:
-        ready_runs = [r for r in runs if (r.get("state") or {}).get("ready")]
+        target_runs = (
+            [r for r in runs if r.get("id") == strategy_id]
+            if strategy_id else runs
+        )
+        ready_runs = [r for r in target_runs if (r.get("state") or {}).get("ready")]
         add(
             "strategy_ready",
             bool(ready_runs),
             (
-                f"{len(ready_runs)} of {len(runs)} book(s) evaluating: "
+                f"{len(ready_runs)} of {len(target_runs)} book(s) evaluating: "
                 + ", ".join(str(r.get("id")) for r in ready_runs)
                 if ready_runs
-                else "No strategy book is ready; every run is warming up or erroring"
+                else (
+                    f"Engine did not report strategy book {strategy_id}"
+                    if strategy_id and not target_runs else
+                    f"{strategy_id} is warming up or erroring"
+                    if strategy_id else
+                    "No strategy book is ready; every run is warming up or erroring"
+                )
             ),
         )
-        errored = [r for r in runs if (r.get("state") or {}).get("last_error")]
+        errored = [r for r in target_runs if (r.get("state") or {}).get("last_error")]
         if errored:
             add(
                 "strategy_errors",
@@ -1356,8 +1395,12 @@ def _live_readiness() -> dict[str, Any]:
         from kite_client import market_status
         from watchdog import STALE_LOOP_INTERVALS, STALE_TICK_SECONDS
 
-        if market_status().get("is_open"):
-            heartbeat = (api_status().get("strategy") or {}).get("heartbeat") or {}
+        current_market = (
+            market_status(exchange=exchange) if is_silver_book else market_status()
+        )
+        if current_market.get("is_open"):
+            live_status = api_status()
+            heartbeat = (live_status.get("strategy") or {}).get("heartbeat") or {}
             loop_age = heartbeat.get("age_seconds")
             loop_limit = float(heartbeat.get("interval_seconds") or 5.0) * STALE_LOOP_INTERVALS
             add(
@@ -1369,14 +1412,42 @@ def _live_readiness() -> dict[str, Any]:
                     else "Mark loop has never run; positions cannot be marked"
                 ),
             )
-            quote_age = (api_status().get("kite") or {}).get("quote_age_seconds")
+            if is_silver_book:
+                symbol = client.silvermic_front_month_symbol()
+                quote = client.get_quote(symbol, max_age=0) if symbol else None
+                quote_timestamp = (quote or {}).get("timestamp")
+                if isinstance(quote_timestamp, datetime):
+                    if quote_timestamp.tzinfo is None:
+                        quote_timestamp = quote_timestamp.replace(tzinfo=db.IST)
+                    quote_age = (
+                        datetime.now(db.IST) - quote_timestamp.astimezone(db.IST)
+                    ).total_seconds()
+                elif quote_timestamp:
+                    try:
+                        parsed_timestamp = datetime.fromisoformat(
+                            str(quote_timestamp).replace("Z", "+00:00")
+                        )
+                        if parsed_timestamp.tzinfo is None:
+                            parsed_timestamp = parsed_timestamp.replace(tzinfo=db.IST)
+                        quote_age = (
+                            datetime.now(db.IST) - parsed_timestamp.astimezone(db.IST)
+                        ).total_seconds()
+                    except ValueError:
+                        quote_age = None
+                else:
+                    quote_age = None
+            else:
+                quote_age = (live_status.get("kite") or {}).get("quote_age_seconds")
             add(
                 "quote_fresh",
-                quote_age is not None and quote_age <= STALE_TICK_SECONDS,
+                quote_age is not None and 0 <= quote_age <= STALE_TICK_SECONDS,
                 (
                     f"Last quote {quote_age:.0f}s ago"
                     if quote_age is not None
-                    else "No quote has arrived; orders cannot be priced"
+                    else (
+                        "No fresh MCX contract quote; orders cannot be priced"
+                        if is_silver_book else "No quote has arrived; orders cannot be priced"
+                    )
                 ),
             )
     except Exception as exc:  # pragma: no cover - defensive
@@ -1386,7 +1457,20 @@ def _live_readiness() -> dict[str, Any]:
     # to gate *arming* LIVE, so skipping the reconciliation until LIVE is already
     # on would leave the one precondition that protects real money unverified at
     # exactly the moment it is needed.
-    sync = manager._live_sync_state(mode=LIVE)
+    if is_silver_book:
+        reconcile_error = manager._live_position_sync_error(
+            LIVE, strategy_id=strategy_id
+        )
+        add(
+            "position_reconciliation",
+            reconcile_error is None,
+            reconcile_error or "All broker SILVERMIC positions match the LIVE ledger",
+        )
+
+    sync = (
+        manager._live_sync_state(mode=LIVE, strategy_id=strategy_id)
+        if strategy_id else manager._live_sync_state(mode=LIVE)
+    )
     if sync is not None:
         if sync.get("error"):
             add("position_sync", False, sync["error"])
@@ -1412,25 +1496,50 @@ def _live_readiness() -> dict[str, Any]:
     # LOT_MARGIN estimate: the estimate is a guess and the whole point of the
     # check is to compare against the number the broker will actually demand.
     try:
-        symbol = client.front_month_symbol()
-        lot_size = int(settings.lot_size)
+        if is_silver_book:
+            symbol = client.silvermic_front_month_symbol()
+            instrument = client.instrument_for_symbol(symbol) if symbol else None
+            contract_ok = bool(
+                instrument
+                and instrument.get("exchange") == "MCX"
+                and instrument.get("instrument_type") == "FUT"
+                and int(instrument.get("lot_size") or 0) > 0
+            )
+            add(
+                "contract",
+                contract_ok,
+                (
+                    f"Verified MCX SILVERMIC contract {symbol}, "
+                    f"lot size {int(instrument['lot_size'])}"
+                    if contract_ok and instrument else
+                    f"Could not verify the current MCX SILVERMIC futures contract {symbol or '(none)'}"
+                ),
+            )
+            lot_size = int(instrument["lot_size"]) if contract_ok and instrument else 0
+            available = client.available_cash(exchange="MCX")
+        else:
+            symbol = client.front_month_symbol()
+            lot_size = int(settings.lot_size)
+            available = client.available_cash()
         # force=True for the same reason as the position sync: this report runs
         # while the bot is still in PAPER, so the client's own mode would
         # short-circuit the read and the check could never see a figure.
-        required = client.required_margin(
-            symbol, "BUY", lot_size, product=settings.product, force=True
+        required = (
+            client.required_margin(
+                symbol, "BUY", lot_size, product=settings.product, force=True
+            )
+            if symbol and lot_size > 0 else None
         )
-        available = client.available_cash()
-        if required is None or available is None:
+        if required is None or available is None or (is_silver_book and required <= 0):
             # Unknown is not the same as fine, but it is also not evidence of a
             # problem: the margin API can be unavailable while the session is
-            # valid. Reported as non-blocking so it is visible without refusing
-            # an arm the operator may have funded another way.
+            # valid. For MCX, an unknown/zero figure is blocking because the
+            # commodity margin pool and contract differ from NIFTY's.
             add(
                 "margin",
                 False,
                 "Could not read the margin requirement or available cash from Kite",
-                blocking=False,
+                blocking=is_silver_book,
             )
         else:
             add(
@@ -1438,11 +1547,17 @@ def _live_readiness() -> dict[str, Any]:
                 float(available) >= float(required),
                 (
                     f"Rs {float(available):,.0f} available, "
-                    f"Rs {float(required):,.0f} needed for 1 lot of {symbol}"
+                    f"Rs {float(required):,.0f} needed for {lot_size} units "
+                    f"of {symbol} from the {exchange} margin pool"
                 ),
             )
     except Exception as exc:  # pragma: no cover - network
-        add("margin", False, f"Could not check margin: {exc}", blocking=False)
+        add(
+            "margin",
+            False,
+            f"Could not check margin: {exc}",
+            blocking=is_silver_book,
+        )
 
     blocking = [c for c in checks if c["blocking"] and not c["ok"]]
     return {
@@ -1453,9 +1568,11 @@ def _live_readiness() -> dict[str, Any]:
 
 
 @app.get("/api/live/readiness", tags=["control"])
-def api_live_readiness() -> dict[str, Any]:
-    """Pre-flight report for arming LIVE mode."""
-    return _live_readiness()
+def api_live_readiness(strategy_id: Optional[str] = Query(None)) -> dict[str, Any]:
+    """Pre-flight report for arming LIVE mode, optionally scoped to one book."""
+    if strategy_id:
+        _find_run(strategy_id)
+    return _live_readiness(strategy_id)
 
 
 @app.get("/api/holidays", tags=["analytics"])
@@ -1748,7 +1865,7 @@ def api_book_mode(request: BookModeRequest) -> dict[str, Any]:
     if run.paper_only and target == LIVE:
         raise HTTPException(
             status_code=409,
-            detail=f"{run.id} is PAPER-only; MCX live execution is not enabled.",
+            detail=f"{run.id} is PAPER-only and cannot be switched to LIVE.",
         )
     previous = run.mode()
     if target == previous:
@@ -1765,7 +1882,7 @@ def api_book_mode(request: BookModeRequest) -> dict[str, Any]:
                 status_code=409,
                 detail="LIVE mode requires KITE_API_KEY, KITE_API_SECRET and KITE_ACCESS_TOKEN.",
             )
-        report = _live_readiness()
+        report = _live_readiness(strategy_id=run.id)
         if not report.get("ready"):
             blocking = [
                 c for c in report.get("checks", [])

@@ -32,8 +32,10 @@ Every one of these is enforced server-side, not just in the UI.
 
 | Gate | Where | Behaviour |
 |---|---|---|
-| NSE session only, 09:15–15:30 IST Mon–Fri | `kite_client.market_status` | **Both PAPER and LIVE** entries blocked outside; holiday-aware |
-| Holiday calendar | `market_calendar` | NSE F&O closures block both modes |
+| NFO session only, 09:15–15:30 IST Mon–Fri | `kite_client.market_status` | **Both PAPER and LIVE** NIFTY entries blocked outside; NSE F&O holiday-aware |
+| MCX session | `kite_client.market_status` | Silver entries follow 09:00–23:30/23:55 IST; all listed 2026 holiday dates are blocked |
+| MCX LIVE calendar | `mcx_calendar` | LIVE entries require a verified date; the checked-in calendar covers 2026 and blocks LIVE beyond that date range |
+| Holiday calendar | `market_calendar` | NSE F&O closures block both NIFTY modes |
 | Front-month symbol + lot size verified | `kite_client.front_month_contract` | Rejects an unverified contract |
 | Duplicate/replayed signals | `order_manager._already_processed` | Rejected |
 | Stale signals (1.5 bars, min 300 s) | `order_manager._signal_age_seconds` | Rejected |
@@ -56,7 +58,7 @@ timeframe moved to 15 minutes, because they arrive around 13 minutes old.
 | Market data | Real (Kite) | Real (Kite) |
 | Signal | Each book's own series, closed bar | Each book's own series, closed bar |
 | Orders | Simulated locally | Sent to Zerodha |
-| Instrument traded | Configured future (NIFTY or SILVERMIC) | NIFTY future |
+| Instrument traded | Configured future (NIFTY or SILVERMIC) | Configured NIFTY or SILVERMIC future |
 | Fills | The contract's own last price | The broker's fill |
 | Outside exchange hours | Refused, never simulated | Refused, never auto-executes |
 | Contract selection | Exchange-specific contract resolver | Kite's instrument dump |
@@ -68,8 +70,10 @@ timeframe moved to 15 minutes, because they arrive around 13 minutes old.
 PAPER mocks *orders*, not market data. The strategy runs identically in both
 modes — only execution differs.
 
-The LIVE column describes the NIFTY books only. SILVERMIC books are PAPER-only;
-MCX live order routing and holiday-calendar handling are not enabled.
+Each book defaults to PAPER. A book can be switched to LIVE only after explicit
+confirmation and its exchange-specific readiness checks. SILVERMIC LIVE uses the
+MCX commodity margin pool and reconciles every SILVERMIC broker position against
+the LIVE ledger. Deployment variables cannot arm or resize Silver books.
 
 Both NIFTY strategies execute on the **NIFTY future**; only the signal series differs.
 GIFT NIFTY 15m reads the GIFT NIFTY index and NIFTY 60m reads the NIFTY spot
@@ -285,7 +289,7 @@ Both books act only inside the NSE session. GIFT NIFTY quotes outside it, but th
 GIFT 15m strategy must not generate or execute a trade outside the permitted
 session, and neither may the NIFTY 60m strategy.
 
-## SILVERMIC books (PAPER only)
+## SILVERMIC books (PAPER default; LIVE opt-in)
 
 The two MCX books use the same front-month `SILVERMIC` future for both Kite
 history and simulated execution. The 60-minute source is aggregated from
@@ -297,15 +301,24 @@ history and simulated execution. The 60-minute source is aggregated from
 | Exit rule | `flat` | `flip` |
 | MA entry filter | off | SMA 100 |
 | Size | 1 lot | 1 lot |
-| Mode | PAPER only | PAPER only |
+| Mode | PAPER by default; LIVE opt-in | PAPER by default; LIVE opt-in |
 
 Contract selection, expiry and lot size come from Kite's `MCX` instrument dump.
-MCX's close is 23:30 IST during US daylight time and 23:55 otherwise; the app
-does not yet bundle an MCX holiday calendar, so the session gate is weekday/time
-only. Before a Silver paper fill, Kite must also return a quote timestamped within
-10 minutes. This prevents a weekend or exchange holiday's stale last price from
-being treated as an executable price. The dashboard cannot switch these books
-to LIVE; live MCX routing is intentionally not implemented.
+MCX's close is 23:30 IST during US daylight time and 23:55 otherwise. The
+exchange-published 2026 calendar is checked in at `bot/data/mcx_holidays.json`.
+Entries are blocked for every listed holiday date, including dates with one
+session marked open, because the exact Silver special-session hours are not
+specified there. Dates beyond 2026 fail closed for LIVE until an updated
+official calendar is added. PAPER continues to use the weekday/session clock
+outside the calendar's coverage.
+Before any Silver fill, Kite must return a fresh quote for the verified contract.
+
+Silver is fixed to one lot and defaults to PAPER; `STRATEGY_3_LIVE`,
+`STRATEGY_4_LIVE`, and their lot/identity overrides are ignored. The dashboard's
+per-book LIVE switch requires explicit confirmation, a valid Kite session,
+calendar coverage, a ready Silver strategy, a fresh MCX quote when the market is
+open, matching broker/ledger positions, and sufficient MCX margin. Silver has no
+stop-loss; exits rely on the configured signal and a single loss is not capped.
 
 The gate is applied to the **signal series**, not only to order placement: a bar
 that closes outside 09:15–15:30 never reaches the strategy. GIFT Nifty quotes ~20

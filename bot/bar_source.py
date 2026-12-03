@@ -889,16 +889,14 @@ class SilverMicroBarSource:
 
 
 def silvermic_bar_in_session(bar_at: Any, seconds: int) -> bool:
-    """Keep weekday MCX bars that overlap its daylight-aware session.
-
-    The application does not bundle MCX holidays, so Silver books additionally
-    require a fresh MCX quote before placing a simulated fill.
-    """
+    """Keep MCX bars that overlap the verified session for their date."""
     try:
         opened = datetime.fromisoformat(str(bar_at))
     except (TypeError, ValueError):
         return True
-    if opened.weekday() >= 5:
+    if opened.tzinfo is None:
+        opened = opened.replace(tzinfo=kite_client.IST)
+    if not kite_client.market_status(opened, exchange="MCX")["is_open"]:
         return False
     close = kite_client.mcx_session_close(opened.replace(tzinfo=kite_client.IST))
     return bar_in_session(

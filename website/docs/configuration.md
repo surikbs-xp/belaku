@@ -173,10 +173,11 @@ reintroduce the vote this strategy deliberately does not have.
 ## Strategies
 
 Four books run: **GIFT NIFTY 15m**, **NIFTY 60m**, **SILVERMIC 15m** and
-**SILVERMIC 60m**. The two Silver books are one lot each and PAPER-only. Their
-data requires authenticated Kite MCX instruments/history; the bot does not
-bundle an MCX holiday calendar, so it only uses weekday/session-time gating and
-requires a fresh quote before a simulated fill. See
+**SILVERMIC 60m**. The two Silver books are fixed at one lot and default to
+PAPER, with an explicit per-book LIVE opt-in. Their data requires authenticated
+Kite MCX instruments/history. The checked-in MCX holiday schedule covers 2026;
+LIVE is blocked beyond that range until an updated official calendar is added.
+Both PAPER and LIVE require a fresh MCX quote before a fill. See
 [Running multiple strategies](./multi-strategy.md).
 
 | Variable | Default | Notes |
@@ -188,7 +189,7 @@ requires a fresh quote before a simulated fill. See
 | `STRATEGY_<n>_EXIT` | Fixed by book | `flat` or `flip`; defined by the strategy. |
 | `STRATEGY_<n>_LOTS` | `1` | NIFTY size is configurable; SILVERMIC is fixed at one lot per book. |
 | `STRATEGY_<n>_ENABLED` | `1` | `0` configures it without starting it. |
-| `STRATEGY_<n>_LIVE` | `0` | NIFTY initial LIVE/PAPER choice; Silver books ignore it and cannot be armed LIVE. |
+| `STRATEGY_<n>_LIVE` | `0` | NIFTY initial LIVE/PAPER choice; Silver books ignore it and always start in PAPER. |
 | `STRATEGY_<n>_FILTER_ADX` | *(off)* | Only enter when ADX(14) exceeds this. |
 | `STRATEGY_<n>_FILTER_MA` | `100` for the 60m book, off for 15m | Only enter on the trend's side of this SMA. |
 | `STRATEGY_<n>_MAX_HOLD` | off (`0`) | Optional time exit after this many trading bars. |

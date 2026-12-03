@@ -454,8 +454,9 @@ class StrategyConfig:
     # in paper, which is the safe direction: an unset flag must never be what
     # puts real money on a signal the operator has not thought about.
     live: bool = False
-    # MCX books are paper-only until MCX order routing, session calendars and
-    # production risk limits have been separately validated.
+    # Whether a book is permanently PAPER-only. This is separate from whether
+    # its identity and size are fixed; the Silver books can now be manually
+    # switched to LIVE without accepting deployment overrides for either.
     paper_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -504,11 +505,12 @@ def strategy_configs() -> list[StrategyConfig]:
 
     Neither carries a stop-loss or a trailing stop: the signal is the only exit.
     The NIFTY books execute on the NFO NIFTY future; SILVERMIC books read and
-    simulate the MCX SILVERMIC front-month future. Source, timeframe and exit
+    execute on the MCX SILVERMIC front-month future. Source, timeframe and exit
     rule come from the code specification rather than the environment.
 
-    ``STRATEGY_<n>_*`` tunes operational knobs. PAPER-only books ignore any LIVE
-    setting, and their API mode cannot be switched to LIVE.
+    ``STRATEGY_<n>_*`` tunes operational knobs. Permanently PAPER-only books
+    ignore any LIVE setting. Fixed books retain their identity and size
+    regardless of environment overrides.
     """
     return [_default_strategy(spec) for spec in DEFAULT_STRATEGIES]
 
@@ -575,7 +577,7 @@ DEFAULT_STRATEGIES: tuple[dict[str, Any], ...] = (
         "exit": "flat",
         "filter_ma": 0,
         "max_hold": 0,
-        "paper_only": True,
+        "fixed": True,
     },
     {
         "index": 4,
@@ -586,7 +588,7 @@ DEFAULT_STRATEGIES: tuple[dict[str, Any], ...] = (
         "exit": "flip",
         "filter_ma": 100,
         "max_hold": 0,
-        "paper_only": True,
+        "fixed": True,
     },
 )
 
@@ -605,13 +607,14 @@ def _default_strategy(spec: dict[str, Any]) -> StrategyConfig:
     exactly the confusion the two-panel layout exists to prevent.
     """
     prefix = f"STRATEGY_{spec['index']}_"
+    fixed = bool(spec.get("fixed") or spec.get("paper_only"))
     return StrategyConfig(
         index=spec["index"],
-        id=spec["id"] if spec.get("paper_only") else (_env(prefix + "ID") or spec["id"]),
+        id=spec["id"] if fixed else (_env(prefix + "ID") or spec["id"]),
         source=spec["source"],
         interval=spec["interval"],
         exit=spec["exit"],
-        lots=1 if spec.get("paper_only") else _env_int(prefix + "LOTS", settings.default_lots),
+        lots=1 if fixed else _env_int(prefix + "LOTS", settings.default_lots),
         enabled=_env_bool(prefix + "ENABLED", True),
         name=spec["name"],
         filter_adx=_env_float(prefix + "FILTER_ADX", 0.0),
@@ -621,7 +624,7 @@ def _default_strategy(spec: dict[str, Any]) -> StrategyConfig:
         filter_ma=_env_int(prefix + "FILTER_MA", spec.get("filter_ma", 0)),
         max_hold=_env_int(prefix + "MAX_HOLD", spec.get("max_hold", 0)),
         premarket=_env_bool(prefix + "PREMARKET", spec.get("premarket", False)),
-        live=False if spec.get("paper_only") else _env_bool(prefix + "LIVE", False),
+        live=False if fixed else _env_bool(prefix + "LIVE", False),
         paper_only=bool(spec.get("paper_only", False)),
     )
 

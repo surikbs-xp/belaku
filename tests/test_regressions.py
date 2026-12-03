@@ -3123,7 +3123,7 @@ def test_a_position_in_a_later_month_is_refused_as_double_exposure(
     result = manager._execute_directional({}, "BUY", "NIFTY26NOVFUT", PAPER, "test", strategy_id=db.DEFAULT_STRATEGY_ID)
 
     assert not result.ok
-    assert "existing nifty futures exposure" in result.reason.lower()
+    assert "existing nfo futures exposure" in result.reason.lower()
     assert client.orders == []
     # Nothing was closed: the refusal happens before any order is placed.
     assert [p["symbol"] for p in db.get_open_positions(mode=PAPER)] == ["NIFTY27JANFUT"]
@@ -3517,6 +3517,109 @@ def test_live_readiness_reports_an_unreadable_broker_position(monkeypatch) -> No
     assert report["ready"] is False
     check = next(c for c in report["checks"] if c["key"] == "position_sync")
     assert check["detail"] == "Zerodha positions unavailable"
+
+
+def test_silver_live_readiness_uses_its_book_mcx_contract_and_margin(monkeypatch, tmp_path) -> None:
+    use_test_database(monkeypatch, tmp_path)
+    import kite_client
+
+    required_orders = []
+
+    class FakeClient:
+        def session_status(self):
+            return {"valid": True}
+
+        def silvermic_front_month_symbol(self):
+            return "SILVERMIC26DECFUT"
+
+        def instrument_for_symbol(self, symbol):
+            assert symbol == "SILVERMIC26DECFUT"
+            return {
+                "exchange": "MCX",
+                "instrument_type": "FUT",
+                "lot_size": 1,
+            }
+
+        def required_margin(self, symbol, action, quantity, **kwargs):
+            required_orders.append((symbol, action, quantity, kwargs))
+            return 42_000.0
+
+        def available_cash(self, exchange="NFO"):
+            assert exchange == "MCX"
+            return 120_000.0
+
+    class FakeManager:
+        paused = False
+        paused_reason = None
+        stopped_all = False
+
+        def _silvermic_book(self, strategy_id):
+            return strategy_id == "silvermic-15m"
+
+        def book_paused(self, _strategy_id):
+            return False
+
+        def _live_position_sync_error(self, mode, *, strategy_id):
+            assert mode == LIVE
+            assert strategy_id == "silvermic-15m"
+            return None
+
+        def _live_sync_state(self, mode, *, strategy_id):
+            assert mode == LIVE
+            assert strategy_id == "silvermic-15m"
+            return {
+                "symbol": "SILVERMIC26DECFUT",
+                "broker": 0,
+                "ledger": 0,
+                "in_sync": True,
+            }
+
+    monkeypatch.setattr(
+        kite_client, "market_status", lambda **_kwargs: {"is_open": False}
+    )
+    monkeypatch.setattr(
+        bot_app,
+        "get_engine",
+        lambda: SimpleNamespace(
+            status=lambda: {
+                "strategies": [
+                    {"id": "nifty-60m", "state": {"ready": True}},
+                    {"id": "silvermic-15m", "state": {"ready": True}},
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(bot_app, "get_client", lambda: FakeClient())
+    monkeypatch.setattr(bot_app, "get_order_manager", lambda: FakeManager())
+    monkeypatch.setattr(
+        bot_app,
+        "get_calendar",
+        lambda: SimpleNamespace(available=True, status=lambda: {"count": 20}),
+    )
+    monkeypatch.setattr(
+        bot_app,
+        "get_mcx_calendar",
+        lambda: SimpleNamespace(
+            status=lambda _day: {"coverage_through": "2026-12-31"}
+        ),
+    )
+    monkeypatch.setattr(bot_app, "live_calendar_error", lambda _day: None)
+    monkeypatch.setattr(
+        bot_app,
+        "settings",
+        SimpleNamespace(
+            is_live_configured=True,
+            lot_size=65,
+            product="NRML",
+        ),
+    )
+
+    report = bot_app._live_readiness("silvermic-15m")
+
+    assert report["ready"] is True
+    assert required_orders[0][0:3] == ("SILVERMIC26DECFUT", "BUY", 1)
+    assert required_orders[0][3]["force"] is True
+    assert any("MCX margin pool" in item["detail"] for item in report["checks"])
 
 
 def test_live_flip_inside_the_window_rolls_the_position(monkeypatch, tmp_path) -> None:
@@ -5574,7 +5677,7 @@ def test_the_four_strategies_are_the_built_in_default(monkeypatch) -> None:
         "silvermic", "60minute", "flip"
     )
     assert silver_60m.filter_ma == 100
-    assert all(c.lots == 1 and c.paper_only and not c.live for c in configs[2:])
+    assert all(c.lots == 1 and not c.paper_only and not c.live for c in configs[2:])
 
 
 def test_the_specification_survives_a_stale_environment(monkeypatch) -> None:
@@ -5682,8 +5785,8 @@ def test_stale_third_strategy_environment_cannot_reconfigure_silver(monkeypatch)
     """The newly assigned third book stays SILVERMIC despite stale environment.
 
     STRATEGY_3_* used to be ignored; it now addresses the first Silver book.
-    Identity, size, mode, interval, and source remain fixed for that PAPER-only
-    book so old deployment variables cannot redirect or arm it.
+    Identity, size and source remain fixed for that book so old deployment
+    variables cannot redirect, resize or arm it.
     """
     import config
 
@@ -5693,6 +5796,8 @@ def test_stale_third_strategy_environment_cannot_reconfigure_silver(monkeypatch)
     monkeypatch.setenv("STRATEGY_3_SOURCE", "gift")
     monkeypatch.setenv("STRATEGY_3_ID", "phantom")
     monkeypatch.setenv("STRATEGY_3_INTERVAL", "60minute")
+    monkeypatch.setenv("STRATEGY_3_LOTS", "4")
+    monkeypatch.setenv("STRATEGY_3_LIVE", "1")
 
     configs = config.strategy_configs()
 
@@ -5703,7 +5808,7 @@ def test_stale_third_strategy_environment_cannot_reconfigure_silver(monkeypatch)
     assert (silver.id, silver.source, silver.interval, silver.lots) == (
         "silvermic-15m", "silvermic", "15minute", 1
     )
-    assert silver.paper_only and silver.live is False
+    assert not silver.paper_only and silver.live is False
 
 
 def test_a_stray_key_renames_nifty_but_does_not_add_a_book(monkeypatch) -> None:
@@ -8013,6 +8118,7 @@ def _broker_spy(monkeypatch, mode):
     class FakeSdk:
         VARIETY_REGULAR = "regular"
         EXCHANGE_NFO = "NFO"
+        EXCHANGE_MCX = "MCX"
         VALIDITY_DAY = "DAY"
         TRANSACTION_TYPE_BUY = "BUY"
         TRANSACTION_TYPE_SELL = "SELL"
@@ -8028,6 +8134,16 @@ def _broker_spy(monkeypatch, mode):
 
         def quote(self, keys):
             return {k: {"depth": {}, "last_price": 25_000.0} for k in keys}
+
+        def margins(self):
+            return {
+                "equity": {"available": {"live_balance": 500_000.0}},
+                "commodity": {"available": {"live_balance": 120_000.0}},
+            }
+
+        def basket_order_margins(self, orders, consider_positions=True):
+            self.margin_orders = orders
+            return {"final": {"total": 42_000.0}}
 
     sdk = FakeSdk()
     client = kite_client.KiteClient()
@@ -8076,6 +8192,23 @@ def test_a_live_book_does_submit_a_real_order(monkeypatch) -> None:
     assert len(sdk.submitted) == 1
     assert sdk.submitted[0]["tradingsymbol"] == "NIFTY26DECFUT"
     assert ack["mocked"] is False
+
+
+def test_silvermic_live_order_and_margin_use_mcx_exchange(monkeypatch) -> None:
+    from config import LIVE
+
+    client, sdk = _broker_spy(monkeypatch, LIVE)
+
+    ack = client.place_order("SILVERMIC26DECFUT", "BUY", 1, 25_000.0, mode=LIVE)
+    required = client.required_margin(
+        "SILVERMIC26DECFUT", "BUY", 1, force=True
+    )
+
+    assert ack["mocked"] is False
+    assert sdk.submitted[0]["exchange"] == "MCX"
+    assert required == 42_000.0
+    assert sdk.margin_orders[0]["exchange"] == "MCX"
+    assert client.available_cash(exchange="MCX") == 120_000.0
 
 
 def test_the_order_manager_passes_the_books_mode_to_the_broker(monkeypatch, tmp_path) -> None:
@@ -9675,6 +9808,53 @@ def test_arming_a_book_live_requires_confirmation(monkeypatch, tmp_path) -> None
     )
     assert response.status_code == 400
     assert "confirm" in response.json()["detail"]
+
+
+def test_silver_book_live_opt_in_uses_its_own_readiness_check(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    class FakeRun:
+        id = "silvermic-15m"
+        paper_only = False
+
+        def __init__(self):
+            self.current_mode = PAPER
+
+        def mode(self):
+            return self.current_mode
+
+        def set_mode(self, mode):
+            self.current_mode = mode
+
+    run = FakeRun()
+    readiness_calls = []
+    resets = []
+    monkeypatch.setattr(bot_app, "_find_run", lambda _strategy_id: run)
+    monkeypatch.setattr(bot_app, "_live_readiness", lambda strategy_id=None: (
+        readiness_calls.append(strategy_id) or {"ready": True, "checks": []}
+    ))
+    monkeypatch.setattr(
+        bot_app,
+        "settings",
+        SimpleNamespace(is_live_configured=True),
+    )
+    monkeypatch.setattr(
+        bot_app,
+        "get_engine",
+        lambda: SimpleNamespace(
+            reset_for_mode=lambda mode, strategy_id=None: resets.append((mode, strategy_id))
+        ),
+    )
+
+    response = TestClient(bot_app.app, base_url="http://localhost").post(
+        "/api/books/mode",
+        json={"strategy_id": "silvermic-15m", "mode": "LIVE", "confirm": True},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["mode"] == LIVE
+    assert readiness_calls == ["silvermic-15m"]
+    assert resets == [(LIVE, "silvermic-15m")]
 
 
 def test_square_off_closes_only_the_named_book(monkeypatch, tmp_path) -> None:
@@ -11291,7 +11471,7 @@ def test_silvermic_60m_history_is_aggregated_from_mcx_15m_bars(monkeypatch) -> N
     }
 
 
-def test_mcx_session_uses_dst_close_and_reports_missing_holiday_calendar() -> None:
+def test_mcx_session_uses_dst_close_and_verified_holiday_calendar() -> None:
     from datetime import datetime
 
     from kite_client import IST, market_status
@@ -11302,29 +11482,59 @@ def test_mcx_session_uses_dst_close_and_reports_missing_holiday_calendar() -> No
     summer = market_status(summer_late, exchange="MCX")
 
     assert winter["is_open"] is True
-    assert winter["calendar_known"] is False
-    assert "weekday-only" in winter["calendar_source"]
+    assert winter["calendar_known"] is True
+    assert "mcxindia.com" in winter["calendar_source"]
     assert summer["is_open"] is False
 
 
-def test_silvermic_book_cannot_be_switched_to_live(monkeypatch) -> None:
+def test_mcx_holiday_calendar_blocks_unconfigured_special_sessions() -> None:
+    from datetime import datetime
+
+    from kite_client import IST, market_status
+
+    jan1 = market_status(datetime(2026, 1, 1, 12, 0, tzinfo=IST), exchange="MCX")
+    holi_evening = market_status(datetime(2026, 3, 3, 18, 0, tzinfo=IST), exchange="MCX")
+    republic_day = market_status(datetime(2026, 1, 26, 12, 0, tzinfo=IST), exchange="MCX")
+
+    assert jan1["is_open"] is False
+    assert holi_evening["is_open"] is False
+    assert holi_evening["calendar_known"] is True
+    assert republic_day["is_open"] is False
+
+
+def test_mcx_live_calendar_fails_closed_beyond_verified_coverage() -> None:
+    from datetime import date
+
+    from mcx_calendar import live_calendar_error
+
+    assert live_calendar_error(date(2026, 12, 3)) is None
+    assert "verified only through 2026-12-31" in live_calendar_error(date(2027, 1, 1))
+
+
+def test_silvermic_book_defaults_to_paper_and_allows_explicit_live_opt_in(
+    monkeypatch, tmp_path
+) -> None:
     from bar_source import SilverMicroBarSource
     from strategy_run import StrategyRun
 
+    use_test_database(monkeypatch, tmp_path)
     run = StrategyRun(
-        "silvermic-15m", SilverMicroBarSource("15minute"), paper_only=True
+        "silvermic-15m", SilverMicroBarSource("15minute")
     )
-    monkeypatch.setattr(run, "stored_mode", lambda: "LIVE")
 
     assert run.mode() == PAPER
-    with pytest.raises(ValueError, match="PAPER-only"):
-        run.set_mode("LIVE")
+    assert run.set_mode("LIVE") == LIVE
+    assert run.mode() == LIVE
 
 
-def test_order_manager_rejects_live_silver_signals_before_order_routing(
+def test_order_manager_blocks_silver_live_when_calendar_is_unverified(
     monkeypatch, tmp_path
 ) -> None:
     use_test_database(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "order_manager.live_calendar_error",
+        lambda _day: "MCX LIVE blocked: holiday calendar is unverified",
+    )
 
     class FakeClient:
         mode = LIVE
@@ -11341,8 +11551,35 @@ def test_order_manager_rejects_live_silver_signals_before_order_routing(
     )
 
     assert result.ok is False
-    assert "PAPER-only" in result.reason
+    assert "holiday calendar is unverified" in result.reason
     assert db.get_open_positions(mode=LIVE, strategy_id="silvermic-15m") == []
+
+
+def test_silvermic_live_reconciliation_checks_broker_positions(monkeypatch, tmp_path) -> None:
+    use_test_database(monkeypatch, tmp_path)
+
+    class FakeClient:
+        mode = LIVE
+
+        def positions(self, force=False):
+            assert force is True
+            return [{"tradingsymbol": "SILVERMIC26DECFUT", "quantity": 0}]
+
+        def silvermic_front_month_symbol(self):
+            return "SILVERMIC26DECFUT"
+
+    manager = OrderManager(FakeClient())
+    db.open_position(
+        "SILVERMIC26DECFUT", 1, 25_000.0, mode=LIVE,
+        source="ENGINE", strategy_id="silvermic-15m",
+    )
+
+    error = manager._live_position_sync_error(
+        LIVE, strategy_id="silvermic-15m"
+    )
+
+    assert error is not None
+    assert "Position mismatch for SILVERMIC26DECFUT" in error
 
 
 def test_silvermic_paper_sizing_uses_kite_contract_metadata() -> None:

@@ -1,0 +1,87 @@
+{
+  "coverage_start": "2026-01-01",
+  "coverage_through": "2026-12-31",
+  "holidays": {
+    "2026-01-01": {
+      "name": "New Year Day",
+      "morning_open": true,
+      "evening_open": false
+    },
+    "2026-01-26": {
+      "name": "Republic Day",
+      "morning_open": false,
+      "evening_open": false
+    },
+    "2026-03-03": {
+      "name": "Holi",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-03-26": {
+      "name": "Shri Ram Navmi",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-03-31": {
+      "name": "Shri Mahavir Jayanti",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-04-03": {
+      "name": "Good Friday",
+      "morning_open": false,
+      "evening_open": false
+    },
+    "2026-04-14": {
+      "name": "Dr. Baba Saheb Ambedkar Jayanti",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-05-01": {
+      "name": "Maharashtra Day",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-05-28": {
+      "name": "Bakri Id",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-06-26": {
+      "name": "Moharram",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-09-14": {
+      "name": "Ganesh Chaturthi",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "morning_open": false,
+      "evening_open": false
+    },
+    "2026-10-20": {
+      "name": "Dassera",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-11-10": {
+      "name": "Diwali-Balipratipada",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-11-24": {
+      "name": "Guru Nanak Jayanti",
+      "morning_open": false,
+      "evening_open": true
+    },
+    "2026-12-25": {
+      "name": "Christmas",
+      "morning_open": false,
+      "evening_open": false
+    }
+  },
+  "source": "https://www.mcxindia.com/market-operations/trading-surveillance/trading-holidays"
+}

@@ -35,6 +35,7 @@ lists.
 | `bot/kite_client.py` | KiteConnect wrapper; quotes, instruments, market clock |
 | `bot/kite_auth.py` | Login callback, token exchange, persistence |
 | `bot/market_calendar.py` | NSE holiday calendar |
+| `bot/mcx_calendar.py` | Verified MCX holiday sessions and LIVE coverage |
 | `bot/database.py` | SQLite persistence |
 | `bot/web/` | No-build single-page dashboard |
 

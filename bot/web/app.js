@@ -2104,7 +2104,7 @@ async function toggleBookMode(event) {
       strategyId,
       action: 'PAPER → LIVE',
       mode: 'LIVE',
-      warn: 'Real money. The book keeps its own stop and risk limits, but fills are final.',
+      warn: 'Real money. This strategy has no stop-loss; exits rely on its signal and a single loss is not capped.',
       okLabel: 'Arm LIVE',
     });
     if (!ok) return;
@@ -2587,7 +2587,7 @@ function renderBookBand(run, perf, accounts, columnKey) {
             data-book-mode-current="${escapeHtml(bookMode)}"
             ${run.paper_only ? 'disabled' : ''}
             title="${escapeHtml(run.paper_only
-              ? 'PAPER-only. MCX live execution is not enabled.'
+              ? 'PAPER-only. LIVE execution is not enabled for this book.'
               : bookMode === 'LIVE'
               ? `Switch ${run.name || run.id} to PAPER. Requires its live position to be flat.`
               : `Switch ${run.name || run.id} to LIVE. Real orders will be placed.`)}"

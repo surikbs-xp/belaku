@@ -132,8 +132,9 @@ this bot did observe, so it is a real signal rather than a boot-time guess.
 The rule is applied to **both NIFTY books and both modes**, and both run it
 inside the NSE session only. GIFT NIFTY quotes outside it, but the GIFT 15m strategy must
 not generate or execute a trade outside the permitted session, and neither may
-the NIFTY 60m strategy. The SILVERMIC books use the MCX session gate and remain
-PAPER-only. See [Execution](/execution#nifty-books-one-instrument) for how the
+The NIFTY 60m strategy. The SILVERMIC books use the MCX session gate, default to
+PAPER, and can be armed LIVE only after MCX-specific checks. See
+[Execution](/execution#nifty-books-one-instrument) for how the
 NIFTY books differ.
 
 The session gate is applied to the **signal series itself**, not only to order

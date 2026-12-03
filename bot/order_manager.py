@@ -21,6 +21,7 @@ from typing import Any, Optional
 import database as db
 import fill
 from config import LIVE, PAPER, get_execution_mode, settings
+from mcx_calendar import live_calendar_error
 from kite_client import (
     KiteClient,
     _expiry_has_passed,
@@ -507,7 +508,9 @@ class OrderManager:
         except Exception:
             return int(settings.lot_size)
 
-    def _live_position_sync_error(self, mode: Optional[str] = None) -> Optional[str]:
+    def _live_position_sync_error(
+        self, mode: Optional[str] = None, *, strategy_id: Optional[str] = None
+    ) -> Optional[str]:
         """Reconcile broker positions against the ledger; a string means blocked.
 
         ``mode`` defaults to the active execution mode. The readiness report
@@ -521,15 +524,31 @@ class OrderManager:
             # still in PAPER, so the client's own mode would short-circuit the
             # read and the gate could never pass.
             broker_positions = self.client.positions(force=True)
-            future_symbols = {
-                str(instrument["tradingsymbol"])
-                for instrument in self.client.nifty_future_instruments()
-                if instrument.get("tradingsymbol")
-            }
+            if self._silvermic_book(strategy_id):
+                future_symbols = {
+                    str(position.get("tradingsymbol") or "")
+                    for position in broker_positions
+                    if str(position.get("tradingsymbol") or "").startswith("SILVERMIC")
+                }
+                future_symbols.update(
+                    str(position["symbol"])
+                    for position in db.get_open_positions(mode=LIVE)
+                    if str(position.get("symbol") or "").startswith("SILVERMIC")
+                )
+                if not future_symbols:
+                    future_symbols.add(self.client.silvermic_front_month_symbol())
+                future_symbols.discard("")
+            else:
+                future_symbols = {
+                    str(instrument["tradingsymbol"])
+                    for instrument in self.client.nifty_future_instruments()
+                    if instrument.get("tradingsymbol")
+                }
         except Exception as exc:
             return f"Could not reconcile Zerodha positions: {exc}"
         if not future_symbols:
-            return "Could not load NIFTY futures instruments to reconcile Zerodha positions"
+            exchange = "SILVERMIC" if self._silvermic_book(strategy_id) else "NIFTY"
+            return f"Could not load {exchange} futures to reconcile Zerodha positions"
 
         # The engine switches to next month five days before expiry, so inside
         # that window the contract it trades is a contract the broker may not be
@@ -562,7 +581,9 @@ class OrderManager:
                 )
         return None
 
-    def _live_sync_state(self, mode: Optional[str] = None) -> Optional[dict[str, Any]]:
+    def _live_sync_state(
+        self, mode: Optional[str] = None, *, strategy_id: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
         """Broker-vs-ledger net quantity for the traded contract, when readable.
 
         This is the authoritative position source for LIVE. A mismatch is not
@@ -577,7 +598,23 @@ class OrderManager:
         # Resolved through the LIVE path rather than `current_symbol()`, which
         # branches on the *active* mode - this must name the live contract even
         # when the report runs while the bot is still in PAPER.
-        symbol = self.client.front_month_symbol()
+        symbol = (
+            self.client.silvermic_front_month_symbol()
+            if self._silvermic_book(strategy_id)
+            else self.client.front_month_symbol()
+        )
+        if not symbol:
+            return {
+                "symbol": "",
+                "broker": None,
+                "ledger": None,
+                "in_sync": False,
+                "error": (
+                    "No current MCX SILVERMIC contract is available"
+                    if self._silvermic_book(strategy_id)
+                    else "No current NIFTY futures contract is available"
+                ),
+            }
         try:
             # force=True for the same reason as above: the readiness report runs
             # before the switch, so the client's mode must not gate the read.
@@ -592,6 +629,10 @@ class OrderManager:
             int(position["quantity"]) * int(position["position_key"])
             for position in db.get_open_positions(mode=LIVE)
             if position["symbol"] == symbol
+            and (
+                not self._silvermic_book(strategy_id)
+                or str(position["symbol"]).startswith("SILVERMIC")
+            )
         )
         return {
             "symbol": symbol,
@@ -601,9 +642,13 @@ class OrderManager:
             "error": None,
         }
 
-    def _margin_available(self, mode: str) -> float:
+    def _margin_available(self, mode: str, exchange: str = "NFO") -> float:
         if mode == LIVE:
-            cash = self.client.available_cash()
+            cash = (
+                self.client.available_cash(exchange="MCX")
+                if exchange.upper() == "MCX"
+                else self.client.available_cash()
+            )
             return float(cash) if cash is not None else 0.0
         return float(db.get_account()["balance"])
 
@@ -625,10 +670,15 @@ class OrderManager:
         """
         if mode == LIVE:
             exact = self.client.required_margin(
-                symbol, action, quantity, price=price, product=settings.product
+                symbol, action, quantity, price=price, product=settings.product,
+                force=True,
             )
             if exact is not None:
                 return exact, True
+            if symbol.startswith("SILVERMIC"):
+                raise RuntimeError(
+                    f"Could not verify MCX margin for {symbol}; refusing LIVE entry"
+                )
         lots = max(1, quantity // max(1, lot_size or settings.lot_size))
         return lots * float(settings.lot_margin), False
 
@@ -1030,8 +1080,10 @@ class OrderManager:
 
         if action not in VALID_ACTIONS:
             return reject(f"Unknown action {action!r}; expected one of {sorted(VALID_ACTIONS)}")
-        if self._silvermic_book(strategy_id) and mode == LIVE:
-            return reject("SILVERMIC books are PAPER-only; MCX live execution is disabled")
+        if self._silvermic_book(strategy_id) and mode == LIVE and action not in {FLAT, PANIC}:
+            calendar_error = live_calendar_error(datetime.now(db.IST).date())
+            if calendar_error:
+                return reject(calendar_error)
 
         if action in {BUY, SELL} and self.book_paused(strategy_id):
             return reject(
@@ -1042,9 +1094,9 @@ class OrderManager:
         if signal_id and self._already_processed(signal_id, mode, strategy_id):
             return reject(f"Duplicate signal_id {signal_id}")
 
-        # Both LIVE and PAPER trade only inside the NSE session. Exits (FLAT,
-        # PANIC) are never blocked: a position that cannot be closed is worse
-        # than one that cannot be opened.
+        # Both LIVE and PAPER trade only inside their exchange session. Exits
+        # (FLAT, PANIC) are never blocked: a position that cannot be closed is
+        # worse than one that cannot be opened.
         open_now = (
             is_market_open(exchange=exchange) if exchange == "MCX" else is_market_open()
         )
@@ -1076,7 +1128,8 @@ class OrderManager:
                             "Re-login from the dashboard."
                         )
                 sync_error = (
-                    self._live_position_sync_error(mode) if mode == LIVE else None
+                    self._live_position_sync_error(mode, strategy_id=strategy_id)
+                    if mode == LIVE and action != PANIC else None
                 )
                 if sync_error:
                     return reject(sync_error)
@@ -1258,7 +1311,10 @@ class OrderManager:
                 open_symbols = ", ".join(sorted({position["symbol"] for position in other_positions}))
                 return ExecutionResult(
                     False, action, mode, symbol,
-                    reason=f"Existing NIFTY futures exposure on {open_symbols}; square it off before rollover",
+                    reason=(
+                        f"Existing {self.exchange_for_strategy(strategy_id)} futures "
+                        f"exposure on {open_symbols}; square it off before rollover"
+                    ),
                 )
 
         if current == target_lots:
@@ -1319,7 +1375,9 @@ class OrderManager:
         required_margin, margin_is_exact = self._required_margin(
             symbol, action, qty, mode, price, lot_size=lot_size
         )
-        available = self._margin_available(mode)
+        available = self._margin_available(
+            mode, exchange=self.exchange_for_strategy(strategy_id)
+        )
         if available < required_margin:
             estimate_note = "" if margin_is_exact else " (estimated)"
             return ExecutionResult(
@@ -1524,7 +1582,10 @@ class OrderManager:
                 if p["mode"] == mode
                 and (symbol is None or p["symbol"] == symbol or p["id"] in reachable)
             ]
-        sync_error = self._live_position_sync_error() if mode == LIVE else None
+        sync_error = (
+            self._live_position_sync_error(strategy_id=strategy_id)
+            if mode == LIVE else None
+        )
         if sync_error:
             # A panic exit must not be blocked by a reconciliation failure. The
             # operator has asked for the book to be flat, so refusing because the
