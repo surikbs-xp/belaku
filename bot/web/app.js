@@ -108,8 +108,15 @@ const state = {
 /* ── Small helpers ─────────────────────────────────────────────────── */
 
 const $ = (id) => document.getElementById(id);
+const renderedHtml = new WeakMap();
 
 const num = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+
+function setHtmlIfChanged(element, html) {
+  if (renderedHtml.get(element) === html) return;
+  renderedHtml.set(element, html);
+  element.innerHTML = html;
+}
 
 /** ₹ formatter; returns an em dash for missing values. */
 function inr(value, decimals = 0) {
@@ -1304,7 +1311,10 @@ function renderDashPositions() {
   setText('dash-positions-exposure', open.length ? inr(exposure) : '—');
 
   if (!open.length) {
-    host.innerHTML = '<p class="dash-positions-empty">No open positions. Each book enters on its own signal.</p>';
+    setHtmlIfChanged(
+      host,
+      '<p class="dash-positions-empty">No open positions. Each book enters on its own signal.</p>',
+    );
     return;
   }
 
@@ -1329,7 +1339,7 @@ function renderDashPositions() {
   const cell = (label, value, cls) => `
     <td class="num ${cls || ''}" data-label="${escapeHtml(label)}">${escapeHtml(value)}</td>`;
 
-  host.innerHTML = keys.map((key) => {
+  setHtmlIfChanged(host, keys.map((key) => {
     const legs = groups.get(key);
     const run = byId.get(key);
     const acct = accounts[key] || {};
@@ -1381,7 +1391,7 @@ function renderDashPositions() {
           </tbody>
         </table>
       </div>`;
-  }).join('');
+  }).join(''));
 }
 
 /**
@@ -1438,7 +1448,7 @@ function renderPositions() {
   }
 
   if (!books.length) {
-    host.innerHTML = '<p class="condition-empty">No strategy is configured.</p>';
+    setHtmlIfChanged(host, '<p class="condition-empty">No strategy is configured.</p>');
     return;
   }
 
@@ -1489,7 +1499,7 @@ function renderPositions() {
       </table>`;
   };
 
-  host.innerHTML = books.map((book) => {
+  setHtmlIfChanged(host, books.map((book) => {
     const isLive = book.mode === 'LIVE';
     const body = book.rows.length
       ? legTable(book.rows, 'Side')
@@ -1503,7 +1513,7 @@ function renderPositions() {
         </div>
         ${body}
       </div>`;
-  }).join('');
+  }).join(''));
 }
 
 async function poll() {
@@ -2347,7 +2357,7 @@ function renderStrategies(payload) {
   const accounts = (payload && payload.accounts) || {};
 
   if (!runs.length) {
-    host.innerHTML = '<p class="condition-empty">No strategy is configured.</p>';
+    setHtmlIfChanged(host, '<p class="condition-empty">No strategy is configured.</p>');
     return;
   }
 
@@ -2364,7 +2374,7 @@ function renderStrategies(payload) {
     buckets.get(key).push(run);
   }
 
-  host.innerHTML = columns.map((column) => {
+  setHtmlIfChanged(host, columns.map((column) => {
     const books = (buckets.get(column.key) || [])
       .slice()
       .sort((a, b) => (a.seconds || 0) - (b.seconds || 0));
@@ -2385,7 +2395,7 @@ function renderStrategies(payload) {
           ${body}
         </div>
       </section>`;
-  }).join('');
+  }).join(''));
 }
 
 /**

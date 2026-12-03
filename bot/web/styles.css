@@ -18,7 +18,10 @@
   --ink-3: #64748b;
 }
 
-html, body { height: 100%; }
+html, body {
+  height: 100%;
+  overflow-anchor: none;
+}
 
 body {
   background-image:
@@ -646,37 +649,18 @@ body {
 @media (min-width: 1200px) { .market-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 
 /* ── Book bands ─────────────────────────────────────────────────────── */
-/* One band per strategy, side by side. Each is a complete view of that book -
-   signal, levels, indicators, rule checks, position, P&L and account - because
-   two books are two independent strategies. A shared panel would have to be read
-   twice and would still not say which figure belonged to which. */
+/* One group per instrument, stacked vertically. Each is a complete view of its
+   books - signal, levels, indicators, rule checks, position, P&L and account. */
 .book-bands {
   display: grid;
   gap: 0.9rem;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   align-items: start;
 }
 
-/* One column per instrument: GIFT Nifty and NIFTY 50 are different markets, so
-   they are read side by side rather than interleaved. Within a column the books
-   are ordered by timeframe, which is the comparison that is actually
-   like-for-like.
-   
-   The container is the *wrapper*, not .book-bands itself: an element cannot
-   restyle itself from its own container query, so putting `container-type` on
-   the grid silently left both columns stacked in one. A container query rather
-   than a viewport one, so the columns respond to the width they are given and a
-   narrow pane still stacks them. */
+/* Each instrument group fills the available width. The wrapper remains a
+   container so the books within a group can adapt to the space they have. */
 .book-bands-wrap { container-type: inline-size; }
-
-/* `auto-fit` rather than a fixed two columns. Both books trade the same
-   instrument, so there is normally exactly one group - and a hardcoded
-   `repeat(2, ...)` left it occupying the left half of the page with the right
-   half empty. `auto-fit` collapses the unused track, so one group fills the
-   width and two would still sit side by side. */
-@container (min-width: 900px) {
-  .book-bands { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
-}
 
 .book-group {
   border: 1px solid var(--edge);
@@ -3222,6 +3206,44 @@ button.cal-cell:hover { border-color: #2c3c5c; filter: brightness(1.15); }
    the only layout that keeps both readable, and the tile is already tall enough
    that one extra row costs nothing. */
 @media (max-width: 520px) {
+  .shell { padding: 0.65rem 0.65rem 1rem; }
+  .appbar { gap: 0.45rem; margin-bottom: 0.45rem; }
+  .header-tools { justify-items: stretch; gap: 0.3rem; }
+  .header-control-row { justify-content: flex-start; }
+
+  .header-status-row {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    width: 100%;
+    padding-bottom: 0.1rem;
+    scrollbar-width: none;
+  }
+
+  .header-status-row::-webkit-scrollbar { display: none; }
+  .header-status-row .pill { flex: none; }
+
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.2rem;
+    padding: 0.2rem;
+  }
+
+  .tab {
+    padding: 0.5rem 0.3rem;
+    font-size: 0.72rem;
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  .quote-item:last-child { grid-column: 1 / -1; }
+
+  .panel-open-positions { padding: 0.65rem 0.75rem; }
+  .panel-open-positions .panel-head { margin-bottom: 0.35rem; }
+  .position-totals { gap: 0.65rem; }
+  .dash-positions-empty { padding: 0.35rem 0.25rem 0.4rem; }
+
   .book-band-head {
     flex-direction: column;
     align-items: stretch;
